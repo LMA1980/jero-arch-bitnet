@@ -214,20 +214,25 @@ fn make_i2s_matrix(rows: usize, cols: usize, seed: usize, scale: f32) -> Vec<u8>
 fn make_tq2_0_matrix(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
     assert_eq!(cols % 256, 0);
     let bpr = cols / 256;
-    let mut out = Vec::with_capacity(rows * bpr * 66);
+    let mut out = vec![0_u8; rows * bpr * 66];
     for r in 0..rows {
         for b in 0..bpr {
             let s_idx = u16::try_from((r + b + seed) % 3).unwrap_or(0);
             let scale = f32_to_f16_bits(0.25 + f32::from(s_idx) * 0.125);
-            out.extend_from_slice(&scale.to_le_bytes());
-            for p in 0..64 {
-                let mut byte = 0_u8;
-                for k in 0..4 {
-                    let code = u8::try_from((r * 5 + b + p + k + seed) % 3).unwrap_or(0);
-                    byte |= (code & 0x03) << (k * 2);
+            let boff = (r * bpr + b) * 66;
+            for j_half in 0..2 {
+                let j = j_half * 32;
+                for m in 0..32 {
+                    let mut byte = 0_u8;
+                    for l in 0..4 {
+                        let idx = j * 4 + l * 32 + m;
+                        let code = u8::try_from((r * 5 + b + idx + seed) % 3).unwrap_or(0);
+                        byte |= (code & 0x03) << (l * 2);
+                    }
+                    out[boff + j + m] = byte;
                 }
-                out.push(byte);
             }
+            out[boff + 64..boff + 66].copy_from_slice(&scale.to_le_bytes());
         }
     }
     out

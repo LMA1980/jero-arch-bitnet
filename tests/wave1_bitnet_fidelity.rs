@@ -260,6 +260,7 @@ fn encode_tq1_0_matrix(
     seed: usize,
     scale_f16: f32,
 ) -> (Vec<u8>, Vec<f32>) {
+    const POW3_BE: [u16; 5] = [81, 27, 9, 3, 1];
     assert_eq!(cols % 256, 0);
     let blocks_per_row = cols / 256;
     let d_bits = encode_f16(scale_f16);
@@ -270,24 +271,30 @@ fn encode_tq1_0_matrix(
     for r in 0..rows {
         for b in 0..blocks_per_row {
             let boff = (r * blocks_per_row + b) * 54;
-            raw[boff..boff + 2].copy_from_slice(&d_bits.to_le_bytes());
             let col_base = b * 256;
-            for byte_idx in 0..51 {
-                let mut packed = 0u8;
-                let mut mul = 1u8;
-                for j in 0..5 {
-                    let c = col_base + byte_idx * 5 + j;
-                    let w = ternary_pattern(seed, r, c);
-                    ref_w[r * cols + c] = f32::from(w) * d;
-                    let t = u8::try_from(w + 1).expect("trit 0..=2");
-                    packed += t * mul;
-                    mul = mul.saturating_mul(3);
-                }
-                raw[boff + 2 + byte_idx] = packed;
+            let mut eval_trit = |idx: usize| -> u16 {
+                let c = col_base + idx;
+                let w = ternary_pattern(seed, r, c);
+                ref_w[r * cols + c] = f32::from(w) * d;
+                u16::try_from(w + 1).expect("trit 0..=2")
+            };
+            for m in 0..32 {
+                let q: u16 = (0..5).map(|n| eval_trit(n * 32 + m) * POW3_BE[n]).sum();
+                raw[boff + m] = u8::try_from((q * 256).div_ceil(243)).expect("fits u8");
             }
-            let last_w = ternary_pattern(seed, r, col_base + 255);
-            ref_w[r * cols + col_base + 255] = f32::from(last_w) * d;
-            raw[boff + 53] = u8::try_from(last_w + 1).expect("trit 0..=2");
+            for m in 0..16 {
+                let q: u16 = (0..5)
+                    .map(|n| eval_trit(160 + n * 16 + m) * POW3_BE[n])
+                    .sum();
+                raw[boff + 32 + m] = u8::try_from((q * 256).div_ceil(243)).expect("fits u8");
+            }
+            for j in 0..4 {
+                let q: u16 = (0..4)
+                    .map(|n| eval_trit(240 + n * 4 + j) * POW3_BE[n])
+                    .sum();
+                raw[boff + 48 + j] = u8::try_from((q * 256).div_ceil(243)).expect("fits u8");
+            }
+            raw[boff + 52..boff + 54].copy_from_slice(&d_bits.to_le_bytes());
         }
     }
     (raw, ref_w)
@@ -309,21 +316,22 @@ fn encode_tq2_0_matrix(
     for r in 0..rows {
         for b in 0..blocks_per_row {
             let boff = (r * blocks_per_row + b) * 66;
-            raw[boff..boff + 2].copy_from_slice(&d_bits.to_le_bytes());
             let col_base = b * 256;
-            for byte_idx in 0..64 {
-                let base_c = col_base + byte_idx * 4;
-                let w0 = ternary_pattern(seed, r, base_c);
-                let w1 = ternary_pattern(seed, r, base_c + 1);
-                let w2 = ternary_pattern(seed, r, base_c + 2);
-                let w3 = ternary_pattern(seed, r, base_c + 3);
-                for (k, &w) in [w0, w1, w2, w3].iter().enumerate() {
-                    ref_w[r * cols + base_c + k] = f32::from(w) * d;
+            for j_half in 0..2 {
+                let j = j_half * 32;
+                for m in 0..32 {
+                    let mut byte = 0_u8;
+                    for l in 0..4 {
+                        let c = col_base + j * 4 + l * 32 + m;
+                        let w = ternary_pattern(seed, r, c);
+                        ref_w[r * cols + c] = f32::from(w) * d;
+                        let code = u8::try_from(w + 1).expect("code 0..=2");
+                        byte |= code << (l * 2);
+                    }
+                    raw[boff + j + m] = byte;
                 }
-                let code = |w: i8| u8::try_from(w + 1).expect("code 0..=2");
-                raw[boff + 2 + byte_idx] =
-                    code(w0) | (code(w1) << 2) | (code(w2) << 4) | (code(w3) << 6);
             }
+            raw[boff + 64..boff + 66].copy_from_slice(&d_bits.to_le_bytes());
         }
     }
     (raw, ref_w)

@@ -69,13 +69,12 @@ fn create_tq1_0_buffer(rows: usize, cols: usize) -> Vec<u8> {
     for r in 0..rows {
         for b in 0..blocks_per_row {
             let offset = (r * blocks_per_row + b) * TQ1_0_BLOCK_BYTES;
-            // FP16 scale = 1.0 (0x3C00)
-            raw[offset..offset + 2].copy_from_slice(&[0x00, 0x3C]);
-            for byte_idx in 0..51 {
+            for byte_idx in 0..52 {
                 // Alternating trits (+1, 0, -1, +1, 0)
-                raw[offset + 2 + byte_idx] = 0x5A;
+                raw[offset + byte_idx] = 0x5A;
             }
-            raw[offset + 53] = 0x02; // +1
+            // FP16 scale = 1.0 (0x3C00)
+            raw[offset + 52..offset + 54].copy_from_slice(&[0x00, 0x3C]);
         }
     }
     raw
@@ -88,12 +87,12 @@ fn create_tq2_0_buffer(rows: usize, cols: usize) -> Vec<u8> {
     for r in 0..rows {
         for b in 0..blocks_per_row {
             let offset = (r * blocks_per_row + b) * TQ2_0_BLOCK_BYTES;
-            // FP16 scale = 1.0 (0x3C00)
-            raw[offset..offset + 2].copy_from_slice(&[0x00, 0x3C]);
             // Fill 64 bytes with 0xAA (each 2-bit pair is 2 -> +1)
             for byte_idx in 0..64 {
-                raw[offset + 2 + byte_idx] = 0xAA;
+                raw[offset + byte_idx] = 0xAA;
             }
+            // FP16 scale = 1.0 (0x3C00)
+            raw[offset + 64..offset + 66].copy_from_slice(&[0x00, 0x3C]);
         }
     }
     raw
