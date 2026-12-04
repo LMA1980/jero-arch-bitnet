@@ -14,10 +14,13 @@ use std::fmt::Write as _;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
     BaselineKernel, QuantizedActQ8View, RopeType, VectorKernel, apply_rope_inplace,
-    apply_rope_with_cos_sin, bf16_to_f32_finite, bitlinear_i8_rvv, compute_rope_cos_sin,
-    dequantize_tensor_row, f16_to_f32_finite, gqa_causal_attention_with_scratch_f32,
-    relu_squared_gate_f32, subln_quantize_absmax_i8, swiglu_f32,
+    apply_rope_with_cos_sin, bf16_to_f32_finite, compute_rope_cos_sin, dequantize_tensor_row,
+    f16_to_f32_finite, gqa_causal_attention_with_scratch_f32, ime::dot_i8_vector,
+    relu_squared_gate_f32, subln_quantize_absmax_i8, swiglu_f32, vec_dot_bf16, vec_dot_f16,
+    vec_dot_q8_0,
 };
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 struct StackLayerKey {
     buf: [u8; 64],
@@ -680,44 +683,60 @@ impl BitNetRecipe {
 
     #[cfg(not(feature = "with-kernels"))]
     pub(crate) fn unpack_tq1_0_block_i8(block: &[u8; 54], out: &mut [i8; 256]) -> f32 {
-        let d_bits = u16::from_le_bytes([block[0], block[1]]);
+        const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+        let d_bits = u16::from_le_bytes([block[52], block[53]]);
         let scale = Self::convert_f16(d_bits);
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "modulo 3 minus 1 yields {-1, 0, 1}"
-        )]
-        for i in 0..51 {
-            let mut b = block[2 + i];
-            let base = i * 5;
-            for j in 0..5 {
-                out[base + j] = ((b % 3) as i8) - 1;
-                b /= 3;
+        let qs = &block[0..48];
+        let qh = &block[48..52];
+
+        for n in 0..5 {
+            let p = POW3[n];
+            let dst = &mut out[n * 32..(n + 1) * 32];
+            for m in 0..32 {
+                let q = qs[m].wrapping_mul(p);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1);
+                dst[m] = xi - 1;
             }
         }
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "modulo 3 minus 1 yields {-1, 0, 1}"
-        )]
-        {
-            out[255] = ((block[53] % 3) as i8) - 1;
+        for n in 0..5 {
+            let p = POW3[n];
+            let dst = &mut out[160 + n * 16..160 + (n + 1) * 16];
+            for m in 0..16 {
+                let q = qs[32 + m].wrapping_mul(p);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1);
+                dst[m] = xi - 1;
+            }
+        }
+        for n in 0..4 {
+            let p = POW3[n];
+            let dst = &mut out[240 + n * 4..240 + (n + 1) * 4];
+            for j in 0..4 {
+                let q = qh[j].wrapping_mul(p);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(1);
+                dst[j] = xi - 1;
+            }
         }
         scale
     }
 
     #[cfg(not(feature = "with-kernels"))]
     pub(crate) fn unpack_tq2_0_block_i8(block: &[u8; 66], out: &mut [i8; 256]) -> f32 {
-        let d_bits = u16::from_le_bytes([block[0], block[1]]);
+        let d_bits = u16::from_le_bytes([block[64], block[65]]);
         let scale = Self::convert_f16(d_bits);
         #[expect(
             clippy::cast_possible_wrap,
             reason = "2-bit code 0..=3 minus 1 fits in i8"
         )]
-        for (i, &byte) in block[2..66].iter().enumerate() {
-            let base = i * 4;
-            out[base] = ((byte & 0x03) as i8) - 1;
-            out[base + 1] = (((byte >> 2) & 0x03) as i8) - 1;
-            out[base + 2] = (((byte >> 4) & 0x03) as i8) - 1;
-            out[base + 3] = (((byte >> 6) & 0x03) as i8) - 1;
+        for j_half in 0..2 {
+            let j = j_half * 32;
+            let qs_half = &block[j..j + 32];
+            for l in 0..4 {
+                let dst = &mut out[j * 4 + l * 32..j * 4 + (l + 1) * 32];
+                let shift = l * 2;
+                for m in 0..32 {
+                    dst[m] = (((qs_half[m] >> shift) & 0x03) as i8) - 1;
+                }
+            }
         }
         scale
     }
@@ -969,6 +988,92 @@ impl BitNetRecipe {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal BitLinear row dot helper takes pre-validated block layout and activation state"
+    )]
+    #[inline]
+    fn eval_bitlinear_block_row(
+        quant: QuantType,
+        row_bytes: &[u8],
+        blocks_per_row: usize,
+        block_elems: usize,
+        block_bytes: usize,
+        i2s_scale: f32,
+        act_i8: &[i8],
+        act_scale: f32,
+    ) -> Result<f32, K3Error> {
+        let mut row_sum = 0.0_f32;
+        let mut w_i8 = [0_i8; 256];
+        for b in 0..blocks_per_row {
+            let boff = b * block_bytes;
+            let block_raw = &row_bytes[boff..boff + block_bytes];
+            let act_blk = &act_i8[b * block_elems..(b + 1) * block_elems];
+            let block_scale = if quant == QuantType::Q8_0 {
+                let scale = Self::convert_f16(u16::from_le_bytes([block_raw[0], block_raw[1]]));
+                #[cfg(feature = "with-kernels")]
+                {
+                    #[expect(
+                        clippy::cast_possible_wrap,
+                        reason = "Q8_0 payload stores signed i8 values"
+                    )]
+                    for (dst, &q) in w_i8[..32].iter_mut().zip(&block_raw[2..34]) {
+                        *dst = q as i8;
+                    }
+                    let acc = dot_i8_vector(&w_i8[..32], act_blk);
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "block int32 accumulation fits safely in f32 mantissa"
+                    )]
+                    {
+                        row_sum += (acc as f32) * (scale * act_scale);
+                    }
+                    continue;
+                }
+                #[cfg(not(feature = "with-kernels"))]
+                {
+                    #[expect(clippy::cast_possible_wrap, reason = "Q8_0 quants are signed i8")]
+                    let acc: i32 = block_raw[2..34]
+                        .iter()
+                        .zip(act_blk)
+                        .map(|(&q_byte, &a)| i32::from(q_byte as i8) * i32::from(a))
+                        .sum();
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "block int32 accumulation fits safely in f32 mantissa"
+                    )]
+                    {
+                        row_sum += (acc as f32) * (scale * act_scale);
+                    }
+                    continue;
+                }
+            } else {
+                crate::repack_cache::unpack_source_block(
+                    quant,
+                    block_raw,
+                    i2s_scale,
+                    &mut w_i8[..block_elems],
+                )?
+            };
+            #[cfg(feature = "with-kernels")]
+            let acc = dot_i8_vector(&w_i8[..block_elems], act_blk);
+            #[cfg(not(feature = "with-kernels"))]
+            let acc: i32 = w_i8[..block_elems]
+                .iter()
+                .zip(act_blk)
+                .map(|(&w, &a)| i32::from(w) * i32::from(a))
+                .sum();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "block int32 accumulation fits safely in f32 mantissa"
+            )]
+            {
+                row_sum += (acc as f32) * (block_scale * act_scale);
+            }
+        }
+        Ok(row_sum)
+    }
+
     /// Dispatches a `BitLinear` projection across RVV or portable fallbacks.
     #[allow(clippy::needless_range_loop)]
     #[expect(
@@ -984,144 +1089,84 @@ impl BitNetRecipe {
         let quant = weights.quant();
         match quant {
             QuantType::I2_S | QuantType::TQ1_0 | QuantType::TQ2_0 | QuantType::Q8_0 => {
-                #[cfg(feature = "with-kernels")]
-                {
-                    bitlinear_i8_rvv(out, weights, act_i8, act_scale)
+                let rows = out.len();
+                let cols = act_i8.len();
+                let total_rows = Self::matrix_row_col_dims(weights, cols, rows)?;
+                let (block_elems, block_bytes, trailer_bytes) = Self::quant_block_layout(quant)
+                    .expect("quant_block_layout handles all block quant variants");
+                if cols % block_elems != 0 {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: weights.name().to_owned(),
+                        offset: weights.offset(),
+                        byte_len: weights.byte_len(),
+                        buffer_len: weights.as_bytes().len(),
+                        reason: format!(
+                            "input width {cols} must be a multiple of {quant:?} block size {block_elems}"
+                        ),
+                    });
                 }
-                #[cfg(not(feature = "with-kernels"))]
-                {
-                    let rows = out.len();
-                    let cols = act_i8.len();
-                    let total_rows = Self::matrix_row_col_dims(weights, cols, rows)?;
-                    let (block_elems, block_bytes, trailer_bytes) = Self::quant_block_layout(quant)
-                        .expect("quant_block_layout handles all block quant variants");
-                    if cols % block_elems != 0 {
-                        return Err(K3Error::TensorBoundsError {
-                            tensor_name: weights.name().to_owned(),
-                            offset: weights.offset(),
-                            byte_len: weights.byte_len(),
-                            buffer_len: weights.as_bytes().len(),
-                            reason: format!(
-                                "input width {cols} must be a multiple of {quant:?} block size {block_elems}"
-                            ),
-                        });
-                    }
-                    let blocks_per_row = cols / block_elems;
-                    let payload_bytes = total_rows * blocks_per_row * block_bytes;
-                    let required_bytes = payload_bytes + trailer_bytes;
-                    let raw = weights.as_bytes();
-                    if raw.len() < required_bytes {
-                        return Err(K3Error::TensorBoundsError {
-                            tensor_name: weights.name().to_owned(),
-                            offset: weights.offset(),
-                            byte_len: weights.byte_len(),
-                            buffer_len: raw.len(),
-                            reason: format!(
-                                "weight buffer length {} is smaller than required {required_bytes} bytes",
-                                raw.len()
-                            ),
-                        });
-                    }
+                let blocks_per_row = cols / block_elems;
+                let row_stride = blocks_per_row * block_bytes;
+                let payload_bytes = total_rows * row_stride;
+                let required_bytes = payload_bytes + trailer_bytes;
+                let raw = weights.as_bytes();
+                if raw.len() < required_bytes {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: weights.name().to_owned(),
+                        offset: weights.offset(),
+                        byte_len: weights.byte_len(),
+                        buffer_len: raw.len(),
+                        reason: format!(
+                            "weight buffer length {} is smaller than required {required_bytes} bytes",
+                            raw.len()
+                        ),
+                    });
+                }
 
-                    let i2s_scale = if quant == QuantType::I2_S {
-                        Self::extract_i2s_scale(raw, payload_bytes, weights)?
-                    } else {
-                        1.0
-                    };
+                let i2s_scale = if quant == QuantType::I2_S {
+                    crate::repack_cache::extract_i2s_trailer(raw, payload_bytes, weights)?
+                } else {
+                    1.0
+                };
 
-                    for (r, out_slot) in out.iter_mut().enumerate().take(rows) {
-                        let row_off = r * blocks_per_row * block_bytes;
-                        let mut row_sum = 0.0_f32;
-                        for b in 0..blocks_per_row {
-                            let boff = row_off + b * block_bytes;
-                            let act_blk = &act_i8[b * block_elems..(b + 1) * block_elems];
-                            match quant {
-                                QuantType::TQ1_0 => {
-                                    let block: &[u8; 54] = raw[boff..boff + 54]
-                                        .try_into()
-                                        .expect("validated TQ1_0 slice length");
-                                    let mut w_i8 = [0_i8; 256];
-                                    let scale = Self::unpack_tq1_0_block_i8(block, &mut w_i8);
-                                    let acc: i32 = w_i8
-                                        .iter()
-                                        .zip(act_blk)
-                                        .map(|(&w, &a)| i32::from(w) * i32::from(a))
-                                        .sum();
-                                    #[expect(
-                                        clippy::cast_precision_loss,
-                                        reason = "block int32 accumulation fits safely in f32 mantissa"
-                                    )]
-                                    {
-                                        row_sum += (acc as f32) * (scale * act_scale);
-                                    }
-                                }
-                                QuantType::TQ2_0 => {
-                                    let block: &[u8; 66] = raw[boff..boff + 66]
-                                        .try_into()
-                                        .expect("validated TQ2_0 slice length");
-                                    let mut w_i8 = [0_i8; 256];
-                                    let scale = Self::unpack_tq2_0_block_i8(block, &mut w_i8);
-                                    let acc: i32 = w_i8
-                                        .iter()
-                                        .zip(act_blk)
-                                        .map(|(&w, &a)| i32::from(w) * i32::from(a))
-                                        .sum();
-                                    #[expect(
-                                        clippy::cast_precision_loss,
-                                        reason = "block int32 accumulation fits safely in f32 mantissa"
-                                    )]
-                                    {
-                                        row_sum += (acc as f32) * (scale * act_scale);
-                                    }
-                                }
-                                QuantType::I2_S => {
-                                    let block: &[u8; 32] = raw[boff..boff + 32]
-                                        .try_into()
-                                        .expect("validated I2_S slice length");
-                                    let mut w_i8 = [0_i8; 128];
-                                    Self::unpack_i2s_block_i8(block, &mut w_i8);
-                                    let acc: i32 = w_i8
-                                        .iter()
-                                        .zip(act_blk)
-                                        .map(|(&w, &a)| i32::from(w) * i32::from(a))
-                                        .sum();
-                                    #[expect(
-                                        clippy::cast_precision_loss,
-                                        reason = "block int32 accumulation fits safely in f32 mantissa"
-                                    )]
-                                    {
-                                        row_sum += (acc as f32) * (i2s_scale * act_scale);
-                                    }
-                                }
-                                QuantType::Q8_0 => {
-                                    let scale = Self::convert_f16(u16::from_le_bytes([
-                                        raw[boff],
-                                        raw[boff + 1],
-                                    ]));
-                                    #[expect(
-                                        clippy::cast_possible_wrap,
-                                        reason = "Q8_0 quants are signed i8"
-                                    )]
-                                    let acc: i32 = raw[boff + 2..boff + 34]
-                                        .iter()
-                                        .zip(act_blk)
-                                        .map(|(&q_byte, &a)| i32::from(q_byte as i8) * i32::from(a))
-                                        .sum();
-                                    #[expect(
-                                        clippy::cast_precision_loss,
-                                        reason = "block int32 accumulation fits safely in f32 mantissa"
-                                    )]
-                                    {
-                                        row_sum += (acc as f32) * (scale * act_scale);
-                                    }
-                                }
-                                _ => {}
+                #[cfg(not(miri))]
+                if rows >= 4096 {
+                    out.par_chunks_mut(64)
+                        .enumerate()
+                        .try_for_each(|(chunk_idx, out_chunk)| {
+                            let r_base = chunk_idx * 64;
+                            for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                                let row_off = (r_base + local_r) * row_stride;
+                                *slot = Self::eval_bitlinear_block_row(
+                                    quant,
+                                    &raw[row_off..row_off + row_stride],
+                                    blocks_per_row,
+                                    block_elems,
+                                    block_bytes,
+                                    i2s_scale,
+                                    act_i8,
+                                    act_scale,
+                                )?;
                             }
-                        }
-                        *out_slot = row_sum;
-                    }
-                    Ok(())
+                            Ok::<(), K3Error>(())
+                        })?;
+                    return Ok(());
                 }
+
+                for (r, out_slot) in out.iter_mut().enumerate().take(rows) {
+                    let row_off = r * row_stride;
+                    *out_slot = Self::eval_bitlinear_block_row(
+                        quant,
+                        &raw[row_off..row_off + row_stride],
+                        blocks_per_row,
+                        block_elems,
+                        block_bytes,
+                        i2s_scale,
+                        act_i8,
+                        act_scale,
+                    )?;
+                }
+                Ok(())
             }
             QuantType::F32 => {
                 let raw = weights.as_bytes();
@@ -1136,7 +1181,7 @@ impl BitNetRecipe {
                         reason: "F32 weight buffer too small".to_owned(),
                     });
                 }
-                for r in 0..rows {
+                let eval_row = |r: usize| -> f32 {
                     let mut sum = 0.0_f32;
                     let row_off = r * cols * 4;
                     for c in 0..cols {
@@ -1150,7 +1195,22 @@ impl BitNetRecipe {
                         let a = f32::from(act_i8[c]) * act_scale;
                         sum += w * a;
                     }
-                    out[r] = sum;
+                    sum
+                };
+                #[cfg(not(miri))]
+                if rows >= 64 {
+                    out.par_chunks_mut(64)
+                        .enumerate()
+                        .for_each(|(chunk_idx, out_chunk)| {
+                            let r_base = chunk_idx * 64;
+                            for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                                *slot = eval_row(r_base + local_r);
+                            }
+                        });
+                    return Ok(());
+                }
+                for (r, slot) in out.iter_mut().enumerate() {
+                    *slot = eval_row(r);
                 }
                 Ok(())
             }
@@ -1167,7 +1227,7 @@ impl BitNetRecipe {
                         reason: "F16 weight buffer too small".to_owned(),
                     });
                 }
-                for r in 0..rows {
+                let eval_row = |r: usize| -> f32 {
                     let mut sum = 0.0_f32;
                     let row_off = r * cols * 2;
                     for c in 0..cols {
@@ -1177,7 +1237,22 @@ impl BitNetRecipe {
                         let a = f32::from(act_i8[c]) * act_scale;
                         sum += w * a;
                     }
-                    out[r] = sum;
+                    sum
+                };
+                #[cfg(not(miri))]
+                if rows >= 64 {
+                    out.par_chunks_mut(64)
+                        .enumerate()
+                        .for_each(|(chunk_idx, out_chunk)| {
+                            let r_base = chunk_idx * 64;
+                            for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                                *slot = eval_row(r_base + local_r);
+                            }
+                        });
+                    return Ok(());
+                }
+                for (r, slot) in out.iter_mut().enumerate() {
+                    *slot = eval_row(r);
                 }
                 Ok(())
             }
@@ -1194,7 +1269,7 @@ impl BitNetRecipe {
                         reason: "BF16 weight buffer too small".to_owned(),
                     });
                 }
-                for r in 0..rows {
+                let eval_row = |r: usize| -> f32 {
                     let mut sum = 0.0_f32;
                     let row_off = r * cols * 2;
                     for c in 0..cols {
@@ -1204,7 +1279,22 @@ impl BitNetRecipe {
                         let a = f32::from(act_i8[c]) * act_scale;
                         sum += w * a;
                     }
-                    out[r] = sum;
+                    sum
+                };
+                #[cfg(not(miri))]
+                if rows >= 64 {
+                    out.par_chunks_mut(64)
+                        .enumerate()
+                        .for_each(|(chunk_idx, out_chunk)| {
+                            let r_base = chunk_idx * 64;
+                            for (local_r, slot) in out_chunk.iter_mut().enumerate() {
+                                *slot = eval_row(r_base + local_r);
+                            }
+                        });
+                    return Ok(());
+                }
+                for (r, slot) in out.iter_mut().enumerate() {
+                    *slot = eval_row(r);
                 }
                 Ok(())
             }
@@ -1854,7 +1944,69 @@ impl BitNetRecipe {
                     Self::matrix_row_col_dims(&head_weight, hidden.len(), logits.len())?;
                 #[cfg(feature = "with-kernels")]
                 {
-                    let _ = (total_rows, pool);
+                    let _ = pool;
+                    if logits.len() == total_rows {
+                        match head_weight.quant() {
+                            QuantType::F16 => return vec_dot_f16(logits, &head_weight, hidden),
+                            QuantType::BF16 => return vec_dot_bf16(logits, &head_weight, hidden),
+                            QuantType::Q8_0 => return vec_dot_q8_0(logits, &head_weight, hidden),
+                            QuantType::F32 => {
+                                let req = total_rows * hidden.len() * 4;
+                                if head_weight.as_bytes().len() < req {
+                                    return Err(K3Error::TensorBoundsError {
+                                        tensor_name: head_weight.name().to_owned(),
+                                        offset: head_weight.offset(),
+                                        byte_len: head_weight.byte_len(),
+                                        buffer_len: head_weight.as_bytes().len(),
+                                        reason: format!(
+                                            "F32 LM head buffer length {} < required {req}",
+                                            head_weight.as_bytes().len()
+                                        ),
+                                    });
+                                }
+                                #[cfg(not(miri))]
+                                if total_rows >= 64 {
+                                    let raw = head_weight.as_bytes();
+                                    let kernel = BaselineKernel::new();
+                                    let cols = hidden.len();
+                                    logits.par_chunks_mut(64).enumerate().for_each(
+                                        |(chunk_idx, out_chunk)| {
+                                            let r_base = chunk_idx * 64;
+                                            let mut chunk_buf = [0.0_f32; 256];
+                                            for (local_r, slot) in out_chunk.iter_mut().enumerate()
+                                            {
+                                                let r_off = (r_base + local_r) * cols * 4;
+                                                let mut sum = 0.0_f32;
+                                                let mut c = 0_usize;
+                                                while c < cols {
+                                                    let n = (cols - c).min(chunk_buf.len());
+                                                    let byte_off = r_off + c * 4;
+                                                    for (dst, bytes) in
+                                                        chunk_buf[..n].iter_mut().zip(
+                                                            raw[byte_off..byte_off + n * 4]
+                                                                .chunks_exact(4),
+                                                        )
+                                                    {
+                                                        *dst = f32::from_le_bytes([
+                                                            bytes[0], bytes[1], bytes[2], bytes[3],
+                                                        ]);
+                                                    }
+                                                    sum += kernel.dot_product_f32(
+                                                        &chunk_buf[..n],
+                                                        &hidden[c..c + n],
+                                                    );
+                                                    c += n;
+                                                }
+                                                *slot = sum;
+                                            }
+                                        },
+                                    );
+                                    return Ok(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let row_buf = scope.alloc_f32_zeroed(hidden.len())?;
                     let kernel = BaselineKernel::new();
                     let chunk_half =
@@ -2125,11 +2277,12 @@ impl BitNetRecipe {
 
             // Deduplicated Pre-QKV SubLN pass shared cleanly by attn_q, attn_k, attn_v
             let scale_qkv = Self::subln(act_hidden_i8, hidden, norm_w_hidden, eps)?;
+            let mut qkv_a_tiles_ready = None;
 
             // BitLinear attn_q
             let q_key = StackLayerKey::format(layer, "attn_q.weight");
             if weights.contains_tensor(q_key.as_str()) {
-                Self::dispatch_proj_with_a_tiles_opt(
+                Self::dispatch_proj_with_shared_a_tiles_opt(
                     cache.as_deref_mut(),
                     weights,
                     q_key.as_str(),
@@ -2137,6 +2290,7 @@ impl BitNetRecipe {
                     act_hidden_i8,
                     scale_qkv,
                     a_tiles_i8,
+                    &mut qkv_a_tiles_ready,
                 )?;
             } else if weights.tensor_count() == 0 {
                 for (i, slot) in q_vec.iter_mut().enumerate() {
@@ -2149,7 +2303,7 @@ impl BitNetRecipe {
             // BitLinear attn_k
             let k_key = StackLayerKey::format(layer, "attn_k.weight");
             if weights.contains_tensor(k_key.as_str()) {
-                Self::dispatch_proj_with_a_tiles_opt(
+                Self::dispatch_proj_with_shared_a_tiles_opt(
                     cache.as_deref_mut(),
                     weights,
                     k_key.as_str(),
@@ -2157,6 +2311,7 @@ impl BitNetRecipe {
                     act_hidden_i8,
                     scale_qkv,
                     a_tiles_i8,
+                    &mut qkv_a_tiles_ready,
                 )?;
             } else if weights.tensor_count() == 0 {
                 for (i, slot) in k_vec.iter_mut().enumerate() {
@@ -2169,7 +2324,7 @@ impl BitNetRecipe {
             // BitLinear attn_v
             let v_key = StackLayerKey::format(layer, "attn_v.weight");
             if weights.contains_tensor(v_key.as_str()) {
-                Self::dispatch_proj_with_a_tiles_opt(
+                Self::dispatch_proj_with_shared_a_tiles_opt(
                     cache.as_deref_mut(),
                     weights,
                     v_key.as_str(),
@@ -2177,6 +2332,7 @@ impl BitNetRecipe {
                     act_hidden_i8,
                     scale_qkv,
                     a_tiles_i8,
+                    &mut qkv_a_tiles_ready,
                 )?;
             } else if weights.tensor_count() == 0 {
                 for (i, slot) in v_vec.iter_mut().enumerate() {
@@ -2332,11 +2488,12 @@ impl BitNetRecipe {
 
             // Deduplicated Pre-FFN SubLN pass shared cleanly by ffn_gate and ffn_up
             let scale_ffn = Self::subln(act_hidden_i8, hidden, norm_w_hidden, eps)?;
+            let mut ffn_a_tiles_ready = None;
 
             // BitLinear ffn_gate
             let gate_key = StackLayerKey::format(layer, "ffn_gate.weight");
             if weights.contains_tensor(gate_key.as_str()) {
-                Self::dispatch_proj_with_a_tiles_opt(
+                Self::dispatch_proj_with_shared_a_tiles_opt(
                     cache.as_deref_mut(),
                     weights,
                     gate_key.as_str(),
@@ -2344,6 +2501,7 @@ impl BitNetRecipe {
                     act_hidden_i8,
                     scale_ffn,
                     a_tiles_i8,
+                    &mut ffn_a_tiles_ready,
                 )?;
             } else if weights.tensor_count() == 0 {
                 for (i, slot) in gate.iter_mut().enumerate() {
@@ -2356,7 +2514,7 @@ impl BitNetRecipe {
             // BitLinear ffn_up
             let up_key = StackLayerKey::format(layer, "ffn_up.weight");
             if weights.contains_tensor(up_key.as_str()) {
-                Self::dispatch_proj_with_a_tiles_opt(
+                Self::dispatch_proj_with_shared_a_tiles_opt(
                     cache.as_deref_mut(),
                     weights,
                     up_key.as_str(),
@@ -2364,6 +2522,7 @@ impl BitNetRecipe {
                     act_hidden_i8,
                     scale_ffn,
                     a_tiles_i8,
+                    &mut ffn_a_tiles_ready,
                 )?;
             } else if weights.tensor_count() == 0 {
                 for (i, slot) in up.iter_mut().enumerate() {

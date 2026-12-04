@@ -20,6 +20,9 @@ use jero_core::{ExecutionContext, K3Error, ModelWeights, QuantType, TensorView};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+#[cfg(not(miri))]
+use rayon::prelude::*;
+
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
     AttentionMaskConfig, gqa_causal_attention_prefill_f32, ime::gemm_i8_ime, relu_squared_gate_f32,
@@ -423,6 +426,53 @@ fn execute_block_tile_step(
     }
 }
 
+#[cfg(not(miri))]
+#[derive(Clone, Copy)]
+struct SyncMutOutPtr {
+    ptr: *mut f32,
+    len: usize,
+}
+
+#[cfg(not(miri))]
+// SAFETY: Used exclusively to write mutually disjoint column ranges `[r_base..r_base + tile_rows]`
+// per `nt` tile across rows `0..m` while `out` remains borrowed for the parallel scope.
+unsafe impl Send for SyncMutOutPtr {}
+#[cfg(not(miri))]
+// SAFETY: Distinct `nt` tasks write disjoint offsets inside `0..self.len` without aliasing.
+unsafe impl Sync for SyncMutOutPtr {}
+
+#[cfg(not(miri))]
+impl SyncMutOutPtr {
+    /// # Safety
+    ///
+    /// Caller must ensure `r_base..r_base + tile_rows` is disjoint across concurrent `nt` indices
+    /// and `(m * out_rows) <= self.len` (`r_base + tile_rows <= out_rows`).
+    #[inline]
+    unsafe fn scatter_tile(
+        self,
+        acc: &[f32],
+        m: usize,
+        m_tiles: usize,
+        out_rows: usize,
+        r_base: usize,
+        tile_rows: usize,
+    ) {
+        for mt in 0..m_tiles {
+            let m_base = mt * TILE_M;
+            let active_m = (m - m_base).min(TILE_M);
+            let acc_mt = &acc[mt * TILE_C..(mt + 1) * TILE_C];
+            for i in 0..active_m {
+                let dst_off = (m_base + i) * out_rows + r_base;
+                debug_assert!(dst_off + tile_rows <= self.len);
+                // SAFETY: Caller verified bounds and disjoint column ranges per tile `nt`.
+                let dst =
+                    unsafe { core::slice::from_raw_parts_mut(self.ptr.add(dst_off), tile_rows) };
+                dst.copy_from_slice(&acc_mt[i * TILE_N..i * TILE_N + tile_rows]);
+            }
+        }
+    }
+}
+
 #[inline]
 fn scatter_tile_outputs(
     out: &mut [f32],
@@ -517,8 +567,41 @@ pub(crate) fn bitlinear_gemm_repacked(
     let all_a_i8 = Aligned128::slice_as_i8(&packed_tiles[..total_tiles]);
     let blk_a_span = m_tiles * block_k_chunks * TILE_BYTES;
     let act_scales_active = &act_scales[..m];
-    let acc = &mut tile_acc_scratch[..acc_len];
 
+    #[cfg(not(miri))]
+    if active_n_tiles >= 4 {
+        let out_ptr = SyncMutOutPtr {
+            ptr: out.as_mut_ptr(),
+            len: out.len(),
+        };
+        (0..active_n_tiles).into_par_iter().for_each_init(
+            || vec![0.0_f32; acc_len],
+            |acc, nt| {
+                let r_base = nt * TILE_N;
+                let tile_rows = (out_rows - r_base).min(TILE_N);
+                acc.fill(0.0);
+                let shape = TileStepShape {
+                    m,
+                    m_tiles,
+                    block_k_chunks,
+                    tile_rows,
+                };
+                for blk in 0..blocks_per_row {
+                    let a_blk = &all_a_i8[blk * blk_a_span..(blk + 1) * blk_a_span];
+                    let b_blk = weights.tile_block_i8(nt, blk);
+                    let w_scales = weights.tile_block_scales(nt, blk);
+                    execute_block_tile_step(acc, a_blk, b_blk, shape, act_scales_active, w_scales);
+                }
+                // SAFETY: Every `nt` covers a disjoint `[nt*8 .. nt*8 + tile_rows)` column slice.
+                unsafe {
+                    out_ptr.scatter_tile(acc, m, m_tiles, out_rows, r_base, tile_rows);
+                }
+            },
+        );
+        return Ok(newly_packed);
+    }
+
+    let acc = &mut tile_acc_scratch[..acc_len];
     for nt in 0..active_n_tiles {
         let r_base = nt * TILE_N;
         let tile_rows = (out_rows - r_base).min(TILE_N);
@@ -677,8 +760,51 @@ fn streaming_block_repack_gemm(
     let all_a_i8 = Aligned128::slice_as_i8(&packed_tiles[..total_tiles]);
     let blk_a_span = m_tiles * layout.block_k_chunks * TILE_BYTES;
     let act_scales_active = &act_scales[..m];
-    let acc = &mut tile_acc_scratch[..acc_len];
 
+    #[cfg(not(miri))]
+    if active_n_tiles >= 4 {
+        let out_ptr = SyncMutOutPtr {
+            ptr: out.as_mut_ptr(),
+            len: out.len(),
+        };
+        (0..active_n_tiles).into_par_iter().try_for_each_init(
+            || {
+                (
+                    vec![0.0_f32; acc_len],
+                    [Aligned128::zeroed(); MAX_BLOCK_K_CHUNKS],
+                    [0_i8; 256],
+                )
+            },
+            |(acc, b_tile_buf, w_buf), nt| -> Result<(), K3Error> {
+                let r_base = nt * TILE_N;
+                let tile_rows = (out_rows - r_base).min(TILE_N);
+                acc.fill(0.0);
+                let shape = TileStepShape {
+                    m,
+                    m_tiles,
+                    block_k_chunks: layout.block_k_chunks,
+                    tile_rows,
+                };
+                for blk in 0..layout.blocks_per_row {
+                    let b_i8 =
+                        Aligned128::slice_as_i8_mut(&mut b_tile_buf[..layout.block_k_chunks]);
+                    let w_scales = unpack_streaming_tile_col(
+                        raw, &layout, r_base, blk, tile_rows, b_i8, w_buf,
+                    )?;
+                    let a_blk = &all_a_i8[blk * blk_a_span..(blk + 1) * blk_a_span];
+                    execute_block_tile_step(acc, a_blk, b_i8, shape, act_scales_active, &w_scales);
+                }
+                // SAFETY: Every `nt` covers a disjoint `[nt*8 .. nt*8 + tile_rows)` column slice.
+                unsafe {
+                    out_ptr.scatter_tile(acc, m, m_tiles, out_rows, r_base, tile_rows);
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(newly_packed);
+    }
+
+    let acc = &mut tile_acc_scratch[..acc_len];
     let mut b_tile_buf = [Aligned128::zeroed(); MAX_BLOCK_K_CHUNKS];
     let mut w_buf = [0_i8; 256];
 

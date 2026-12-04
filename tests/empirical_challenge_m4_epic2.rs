@@ -115,6 +115,7 @@ fn _create_tq1_0_raw(rows: usize, cols: usize, val: i8) -> Vec<u8> {
 }
 
 fn create_tq1_0_pattern(rows: usize, cols: usize, pattern: impl Fn(usize, usize) -> i8) -> Vec<u8> {
+    const POW3_BE: [u16; 5] = [81, 27, 9, 3, 1];
     assert_eq!(cols % 256, 0);
     let blocks_per_row = cols / 256;
     let mut raw = vec![0u8; rows * blocks_per_row * 54];
@@ -122,33 +123,33 @@ fn create_tq1_0_pattern(rows: usize, cols: usize, pattern: impl Fn(usize, usize)
     for r in 0..rows {
         for b in 0..blocks_per_row {
             let offset = (r * blocks_per_row + b) * 54;
-            // FP16 scale = 1.0 (0x3C00)
-            raw[offset..offset + 2].copy_from_slice(&[0x00, 0x3C]);
             let col_base = b * 256;
-            for byte_idx in 0..51 {
-                let mut byte_val = 0u8;
-                let mut mul = 1u8;
-                for trit_idx in 0..5 {
-                    let c = col_base + byte_idx * 5 + trit_idx;
-                    let val = pattern(r, c);
-                    let t = match val {
-                        -1 => 0u8,
-                        0 => 1u8,
-                        1 => 2u8,
-                        _ => 1u8,
-                    };
-                    byte_val += t * mul;
-                    mul = mul.saturating_mul(3);
+            let eval_trit = |idx: usize| -> u16 {
+                match pattern(r, col_base + idx) {
+                    -1 => 0,
+                    0 => 1,
+                    1 => 2,
+                    _ => 1,
                 }
-                raw[offset + 2 + byte_idx] = byte_val;
-            }
-            let last_val = pattern(r, col_base + 255);
-            raw[offset + 53] = match last_val {
-                -1 => 0u8,
-                0 => 1u8,
-                1 => 2u8,
-                _ => 1u8,
             };
+            for m in 0..32 {
+                let q: u16 = (0..5).map(|n| eval_trit(n * 32 + m) * POW3_BE[n]).sum();
+                raw[offset + m] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
+            }
+            for m in 0..16 {
+                let q: u16 = (0..5)
+                    .map(|n| eval_trit(160 + n * 16 + m) * POW3_BE[n])
+                    .sum();
+                raw[offset + 32 + m] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
+            }
+            for j in 0..4 {
+                let q: u16 = (0..4)
+                    .map(|n| eval_trit(240 + n * 4 + j) * POW3_BE[n])
+                    .sum();
+                raw[offset + 48 + j] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
+            }
+            // FP16 scale = 1.0 (0x3C00)
+            raw[offset + 52..offset + 54].copy_from_slice(&[0x00, 0x3C]);
         }
     }
     raw

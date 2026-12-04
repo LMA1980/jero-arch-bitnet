@@ -10,9 +10,12 @@ use jero_core::{
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
+
+#[cfg(not(miri))]
+use rayon::prelude::*;
 
 #[cfg(feature = "with-kernels")]
 pub use jero_kernels_rvv::Aligned128;
@@ -511,6 +514,13 @@ pub fn default_decode_workers() -> usize {
         {
             return parsed.clamp(1, 64);
         }
+        if let Some(raw) = std::env::var_os("RAYON_NUM_THREADS")
+            && let Ok(text) = raw.into_string()
+            && let Ok(parsed) = text.trim().parse::<usize>()
+            && parsed >= 1
+        {
+            return parsed.clamp(1, 64);
+        }
         thread::available_parallelism()
             .map_or(1, usize::from)
             .clamp(1, 8)
@@ -937,6 +947,10 @@ impl RepackedTernaryMatrix {
     ///
     /// Returns [`K3Error::TensorBoundsError`] if `view.quant()` is unsupported, dimensions mismatch,
     /// or backing bytes are truncated.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates block geometry and dispatches tile-parallel repacking across all ternary formats"
+    )]
     pub fn from_tensor_counted(
         view: &TensorView<'_>,
         rows: usize,
@@ -988,18 +1002,24 @@ impl RepackedTernaryMatrix {
 
         let n_tiles = rows.div_ceil(TILE_N);
         let block_k_chunks = block_elems / TILE_K;
-        let mut tiles = vec![Aligned128::zeroed(); n_tiles * blocks_per_row * block_k_chunks];
-        let mut block_scales = vec![0.0_f32; n_tiles * blocks_per_row * TILE_N];
-        let tile_i8 = Aligned128::slice_as_i8_mut(&mut tiles);
-        let mut w_buf = [0_i8; 256];
-        let mut unpack_calls = 0_u64;
+        let tile_blocks_per_row = blocks_per_row * block_k_chunks;
+        let scale_elems_per_tile = blocks_per_row * TILE_N;
+        let mut tiles = vec![Aligned128::zeroed(); n_tiles * tile_blocks_per_row];
+        let mut block_scales = vec![0.0_f32; n_tiles * scale_elems_per_tile];
+        let unpack_calls = AtomicU64::new(0);
 
-        for nt in 0..n_tiles {
+        let repack_tile = |nt: usize,
+                           tile_slice: &mut [Aligned128],
+                           scale_slice: &mut [f32]|
+         -> Result<u64, K3Error> {
+            let tile_i8 = Aligned128::slice_as_i8_mut(tile_slice);
+            let mut w_buf = [0_i8; 256];
+            let mut local_calls = 0_u64;
             let r_base = nt * TILE_N;
             let tile_rows = (rows - r_base).min(TILE_N);
             for blk in 0..blocks_per_row {
-                let scale_base = (nt * blocks_per_row + blk) * TILE_N;
-                let tile_blk_base = (nt * blocks_per_row + blk) * block_k_chunks;
+                let scale_base = blk * TILE_N;
+                let tile_blk_base = blk * block_k_chunks;
                 for j in 0..tile_rows {
                     let row = r_base + j;
                     let boff = (row * blocks_per_row + blk) * block_bytes;
@@ -1009,8 +1029,8 @@ impl RepackedTernaryMatrix {
                         i2_s_scale,
                         &mut w_buf[..block_elems],
                     )?;
-                    unpack_calls += 1;
-                    block_scales[scale_base + j] = scale;
+                    local_calls += 1;
+                    scale_slice[scale_base + j] = scale;
                     for ch in 0..block_k_chunks {
                         let dst_off = (tile_blk_base + ch) * TILE_BYTES + j * TILE_K;
                         let src_off = ch * TILE_K;
@@ -1019,6 +1039,43 @@ impl RepackedTernaryMatrix {
                     }
                 }
             }
+            Ok(local_calls)
+        };
+
+        #[cfg(not(miri))]
+        if n_tiles >= 4 {
+            tiles
+                .par_chunks_mut(tile_blocks_per_row)
+                .zip(block_scales.par_chunks_mut(scale_elems_per_tile))
+                .enumerate()
+                .try_for_each(|(nt, (tile_slice, scale_slice))| {
+                    let calls = repack_tile(nt, tile_slice, scale_slice)?;
+                    unpack_calls.fetch_add(calls, Ordering::Relaxed);
+                    Ok::<(), K3Error>(())
+                })?;
+            return Ok((
+                Self {
+                    quant,
+                    rows,
+                    cols,
+                    n_tiles,
+                    blocks_per_row,
+                    block_elems,
+                    block_k_chunks,
+                    tiles,
+                    block_scales,
+                },
+                unpack_calls.load(Ordering::Relaxed),
+            ));
+        }
+
+        for (nt, (tile_slice, scale_slice)) in tiles
+            .chunks_exact_mut(tile_blocks_per_row)
+            .zip(block_scales.chunks_exact_mut(scale_elems_per_tile))
+            .enumerate()
+        {
+            let calls = repack_tile(nt, tile_slice, scale_slice)?;
+            unpack_calls.fetch_add(calls, Ordering::Relaxed);
         }
 
         Ok((
@@ -1033,7 +1090,7 @@ impl RepackedTernaryMatrix {
                 tiles,
                 block_scales,
             },
-            unpack_calls,
+            unpack_calls.load(Ordering::Relaxed),
         ))
     }
 
@@ -1280,6 +1337,20 @@ impl RepackedTernaryMatrix {
         a_tiles_i8: &mut [i8],
         pool: &DecodeWorkerPool,
     ) -> Result<(), K3Error> {
+        self.bitlinear_gemv_with_prepared_a_tiles_pool(
+            out, act_i8, act_scale, a_tiles_i8, pool, true,
+        )
+    }
+
+    pub(crate) fn bitlinear_gemv_with_prepared_a_tiles_pool(
+        &self,
+        out: &mut [f32],
+        act_i8: &[i8],
+        act_scale: f32,
+        a_tiles_i8: &mut [i8],
+        pool: &DecodeWorkerPool,
+        prepare_a_tiles: bool,
+    ) -> Result<(), K3Error> {
         let needed_a = self.a_tiles_i8_len();
         if out.len() > self.rows || act_i8.len() != self.cols || a_tiles_i8.len() < needed_a {
             return Err(K3Error::TensorBoundsError {
@@ -1302,7 +1373,9 @@ impl RepackedTernaryMatrix {
         }
 
         let a_active = &mut a_tiles_i8[..needed_a];
-        prepare_a_tiles_slice(a_active, act_i8, self.blocks_per_row, self.block_k_chunks);
+        if prepare_a_tiles {
+            prepare_a_tiles_slice(a_active, act_i8, self.blocks_per_row, self.block_k_chunks);
+        }
         let a_ro: &[i8] = a_active;
         pool.par_for_each_rows(out, TILE_N, |row_offset, chunk| {
             self.eval_tile_range(chunk, row_offset, a_ro, act_scale);
@@ -1322,6 +1395,10 @@ impl RepackedTernaryMatrix {
         let b_i8 = Aligned128::slice_as_i8(&self.tiles);
         let blk_stride = self.block_k_chunks * TILE_BYTES;
         let local_n_tiles = out_chunk.len().div_ceil(TILE_N);
+        let is_ternary = matches!(
+            self.quant,
+            QuantType::TQ1_0 | QuantType::TQ2_0 | QuantType::I2_S
+        );
 
         for local_nt in 0..local_n_tiles {
             let nt = first_nt + local_nt;
@@ -1333,7 +1410,8 @@ impl RepackedTernaryMatrix {
                 let a_blk = &a_i8[blk * blk_stride..(blk + 1) * blk_stride];
                 let b_idx = (nt * self.blocks_per_row + blk) * blk_stride;
                 let b_blk = &b_i8[b_idx..b_idx + blk_stride];
-                let dot_c = compute_tile_row0_dots(a_blk, b_blk, self.block_k_chunks);
+                let dot_c =
+                    compute_tile_row0_dots_for_quant(a_blk, b_blk, self.block_k_chunks, is_ternary);
                 let scale_base = (nt * self.blocks_per_row + blk) * TILE_N;
 
                 for j in 0..tile_rows {
@@ -1636,6 +1714,172 @@ pub(crate) fn compute_tile_row0_dots_scalar(
     out
 }
 
+/// Accumulates `w * a` vertically across all `k_chunks` inside `e16,m2` registers (`v16..v31`)
+/// for ternary weights (`w in {-1, 0, 1}`, max partial sum `<= k_chunks * 128`), deferring
+/// horizontal `vwredsum.vs` to once per block instead of once per `16`-element chunk.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass 1x8 ternary RVV 1.0 kernel with deferred block-end vwredsum.vs"
+)]
+#[inline]
+fn compute_tile_row0_dots_ternary_rvv(
+    a_blk: &[i8],
+    b_blk: &[i8],
+    k_chunks: usize,
+) -> [i32; TILE_N] {
+    let mut out = [0_i32; TILE_N];
+    if k_chunks == 0 {
+        return out;
+    }
+    assert!(a_blk.len() >= k_chunks * TILE_BYTES);
+    assert!(b_blk.len() >= k_chunks * TILE_BYTES);
+    let pa = a_blk.as_ptr();
+    let pb = b_blk.as_ptr();
+    let rem_chunks = k_chunks;
+    let out_ptr = out.as_mut_ptr();
+    // SAFETY: Caller verified `a_blk` and `b_blk` hold `>= k_chunks * 128` bytes, `k_chunks <= 64`,
+    // and weights are ternary `{-1, 0, 1}` so per-lane `i16` sums never exceed `64 * 128 = 8192`.
+    // Accumulators `v16..v31` (`8 x e16,m2`) are completely disjoint from `v1..v9` (`e8,m1`) and
+    // final reduction registers `v0..v7` (`e32,m1`).
+    unsafe {
+        core::arch::asm!(
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vmv.v.i v16, 0",
+            "vmv.v.i v18, 0",
+            "vmv.v.i v20, 0",
+            "vmv.v.i v22, 0",
+            "vmv.v.i v24, 0",
+            "vmv.v.i v26, 0",
+            "vmv.v.i v28, 0",
+            "vmv.v.i v30, 0",
+            "2:",
+            "vsetivli zero, 16, e8, m1, ta, ma",
+            "vle8.v v8, ({pa})",
+            "addi t0, {pb}, 16",
+            "addi t1, {pb}, 32",
+            "addi t2, {pb}, 48",
+            "addi t3, {pb}, 64",
+            "vle8.v v1, ({pb})",
+            "vle8.v v2, (t0)",
+            "vle8.v v3, (t1)",
+            "vle8.v v4, (t2)",
+            "vle8.v v5, (t3)",
+            "addi t0, {pb}, 80",
+            "addi t1, {pb}, 96",
+            "addi t2, {pb}, 112",
+            "vle8.v v6, (t0)",
+            "vle8.v v7, (t1)",
+            "vle8.v v9, (t2)",
+            "vwmacc.vv v16, v8, v1",
+            "vwmacc.vv v18, v8, v2",
+            "vwmacc.vv v20, v8, v3",
+            "vwmacc.vv v22, v8, v4",
+            "vwmacc.vv v24, v8, v5",
+            "vwmacc.vv v26, v8, v6",
+            "vwmacc.vv v28, v8, v7",
+            "vwmacc.vv v30, v8, v9",
+            "addi {pa}, {pa}, 128",
+            "addi {pb}, {pb}, 128",
+            "addi {rem}, {rem}, -1",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vmv.v.i v1, 0",
+            "vmv.v.i v2, 0",
+            "vmv.v.i v3, 0",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v5, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v7, 0",
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwredsum.vs v0, v16, v0",
+            "vwredsum.vs v1, v18, v1",
+            "vwredsum.vs v2, v20, v2",
+            "vwredsum.vs v3, v22, v3",
+            "vwredsum.vs v4, v24, v4",
+            "vwredsum.vs v5, v26, v5",
+            "vwredsum.vs v6, v28, v6",
+            "vwredsum.vs v7, v30, v7",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v0",
+            "sw t0, 0({pout})",
+            "vmv.x.s t0, v1",
+            "sw t0, 4({pout})",
+            "vmv.x.s t0, v2",
+            "sw t0, 8({pout})",
+            "vmv.x.s t0, v3",
+            "sw t0, 12({pout})",
+            "vmv.x.s t0, v4",
+            "sw t0, 16({pout})",
+            "vmv.x.s t0, v5",
+            "sw t0, 20({pout})",
+            "vmv.x.s t0, v6",
+            "sw t0, 24({pout})",
+            "vmv.x.s t0, v7",
+            "sw t0, 28({pout})",
+            pa = inout(reg) pa => _,
+            pb = inout(reg) pb => _,
+            rem = inout(reg) rem_chunks => _,
+            pout = in(reg) out_ptr,
+            out("t0") _,
+            out("t1") _,
+            out("t2") _,
+            out("t3") _,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
+#[inline]
+fn compute_tile_row0_dots_for_quant(
+    a_blk: &[i8],
+    b_blk: &[i8],
+    k_chunks: usize,
+    is_ternary: bool,
+) -> [i32; TILE_N] {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        if is_ternary && k_chunks <= 64 {
+            compute_tile_row0_dots_ternary_rvv(a_blk, b_blk, k_chunks)
+        } else {
+            compute_tile_row0_dots_rvv(a_blk, b_blk, k_chunks)
+        }
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        let _ = is_ternary;
+        compute_tile_row0_dots_scalar(a_blk, b_blk, k_chunks)
+    }
+}
+
 #[inline]
 fn compute_tile_row0_dots(a_blk: &[i8], b_blk: &[i8], k_chunks: usize) -> [i32; TILE_N] {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -1757,14 +2001,243 @@ pub(crate) fn unpack_source_block(
     }
 }
 
+/// Eagerly-initialized `256 KiB` F16 -> finite f32 lookup table for branchless LM-head decoding.
+fn f16_lm_head_lut() -> &'static [f32; 65536] {
+    static F16_LM_LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    F16_LM_LUT.get_or_init(|| {
+        let mut lut = vec![0.0_f32; 65536].into_boxed_slice();
+        for (bits, slot) in lut.iter_mut().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "index in 0..65536 fits in u16"
+            )]
+            {
+                *slot = BitNetRecipe::convert_f16(bits as u16);
+            }
+        }
+        lut.try_into().expect("65536-entry F16 LUT")
+    })
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn dot_4row_f32_chunk_rvv(
+    w0: &[f32],
+    w1: &[f32],
+    w2: &[f32],
+    w3: &[f32],
+    x: &[f32],
+    acc: &mut [f32; 4],
+) {
+    let rem = x.len();
+    if rem == 0 {
+        return;
+    }
+    let pw0 = w0.as_ptr();
+    let pw1 = w1.as_ptr();
+    let pw2 = w2.as_ptr();
+    let pw3 = w3.as_ptr();
+    let px = x.as_ptr();
+    let d0: f32;
+    let d1: f32;
+    let d2: f32;
+    let d3: f32;
+    // SAFETY: Caller guarantees `w0..w3` and `x` each hold at least `rem` readable `f32` elements.
+    // All `m4` register groups (`v4:7`, `v8:11`, `v12:15`, `v16:19`, `v20:23`, `v24:27`) are disjoint,
+    // zeroed over full `VLMAX`, accumulated with `tu` (tail-undisturbed), and reduced across `VLMAX`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vmv.v.i v12, 0",
+            "vmv.v.i v16, 0",
+            "vmv.v.i v20, 0",
+            "vmv.v.i v24, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e32, m4, tu, ma",
+            "vle32.v v8, ({px})",
+            "vle32.v v4, ({pw0})",
+            "vfmacc.vv v12, v8, v4",
+            "vle32.v v4, ({pw1})",
+            "vfmacc.vv v16, v8, v4",
+            "vle32.v v4, ({pw2})",
+            "vfmacc.vv v20, v8, v4",
+            "vle32.v v4, ({pw3})",
+            "vfmacc.vv v24, v8, v4",
+            "slli {step}, {vl}, 2",
+            "add {px}, {px}, {step}",
+            "add {pw0}, {pw0}, {step}",
+            "add {pw1}, {pw1}, {step}",
+            "add {pw2}, {pw2}, {step}",
+            "add {pw3}, {pw3}, {step}",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v12, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d0}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v16, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d1}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v20, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d2}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v24, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d3}, v0",
+            pw0 = inout(reg) pw0 => _,
+            pw1 = inout(reg) pw1 => _,
+            pw2 = inout(reg) pw2 => _,
+            pw3 = inout(reg) pw3 => _,
+            px = inout(reg) px => _,
+            rem = inout(reg) rem => _,
+            vl = out(reg) _,
+            step = out(reg) _,
+            d0 = out(freg) d0,
+            d1 = out(freg) d1,
+            d2 = out(freg) d2,
+            d3 = out(freg) d3,
+            out("v0") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            options(nostack),
+        );
+    }
+    acc[0] += d0;
+    acc[1] += d1;
+    acc[2] += d2;
+    acc[3] += d3;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal compact F16/BF16 LUT + 4-row RVV FMA LM-head slice evaluator"
+)]
+#[inline]
+fn eval_dense_half_chunk(
+    chunk: &mut [f32],
+    row_off: usize,
+    is_bf16: bool,
+    cols: usize,
+    blocks_per_row: usize,
+    data: &[Aligned128],
+    hidden: &[f32],
+    f16_lut: Option<&[f32; 65536]>,
+) {
+    let lut = f16_lut.unwrap_or_else(|| f16_lm_head_lut());
+    let mut r_local = 0_usize;
+    let n_rows = chunk.len();
+
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        let rows4 = (n_rows / 4) * 4;
+        let mut w0 = [0.0_f32; 256];
+        let mut w1 = [0.0_f32; 256];
+        let mut w2 = [0.0_f32; 256];
+        let mut w3 = [0.0_f32; 256];
+        while r_local < rows4 {
+            let r0 = row_off + r_local;
+            let row0 =
+                &Aligned128::slice_as_u16(&data[r0 * blocks_per_row..(r0 + 1) * blocks_per_row])
+                    [..cols];
+            let row1 = &Aligned128::slice_as_u16(
+                &data[(r0 + 1) * blocks_per_row..(r0 + 2) * blocks_per_row],
+            )[..cols];
+            let row2 = &Aligned128::slice_as_u16(
+                &data[(r0 + 2) * blocks_per_row..(r0 + 3) * blocks_per_row],
+            )[..cols];
+            let row3 = &Aligned128::slice_as_u16(
+                &data[(r0 + 3) * blocks_per_row..(r0 + 4) * blocks_per_row],
+            )[..cols];
+            let mut acc = [0.0_f32; 4];
+            let mut c = 0_usize;
+            while c < cols {
+                let n = (cols - c).min(256);
+                if is_bf16 {
+                    for i in 0..n {
+                        w0[i] = BitNetRecipe::convert_bf16(row0[c + i]);
+                        w1[i] = BitNetRecipe::convert_bf16(row1[c + i]);
+                        w2[i] = BitNetRecipe::convert_bf16(row2[c + i]);
+                        w3[i] = BitNetRecipe::convert_bf16(row3[c + i]);
+                    }
+                } else {
+                    for i in 0..n {
+                        w0[i] = lut[usize::from(row0[c + i])];
+                        w1[i] = lut[usize::from(row1[c + i])];
+                        w2[i] = lut[usize::from(row2[c + i])];
+                        w3[i] = lut[usize::from(row3[c + i])];
+                    }
+                }
+                dot_4row_f32_chunk_rvv(
+                    &w0[..n],
+                    &w1[..n],
+                    &w2[..n],
+                    &w3[..n],
+                    &hidden[c..c + n],
+                    &mut acc,
+                );
+                c += n;
+            }
+            chunk[r_local..r_local + 4].copy_from_slice(&acc);
+            r_local += 4;
+        }
+    }
+
+    while r_local < n_rows {
+        let r = row_off + r_local;
+        let row_u16 =
+            &Aligned128::slice_as_u16(&data[r * blocks_per_row..(r + 1) * blocks_per_row])[..cols];
+        let mut sum = 0.0_f32;
+        if is_bf16 {
+            for (&bits, &x) in row_u16.iter().zip(hidden) {
+                sum += BitNetRecipe::convert_bf16(bits) * x;
+            }
+        } else {
+            for (&bits, &x) in row_u16.iter().zip(hidden) {
+                sum += lut[usize::from(bits)] * x;
+            }
+        }
+        chunk[r_local] = sum;
+        r_local += 1;
+    }
+}
+
 /// Compact `128-byte`-aligned embedding / LM-head storage avoiding `f32` table expansion.
 #[derive(Debug, Clone)]
 pub enum CompactLmHeadMatrix {
-    /// Kernel-backed compact [`RepackedWeight`] (`DenseHalf` for `F16`/`BF16`, `BlockScaledI8` for `Q8_0`).
+    /// Kernel-backed compact [`RepackedWeight`] (`BlockScaledI8` for `Q8_0`, `DenseF32` for `F32`).
     #[cfg(feature = "with-kernels")]
     Repacked(RepackedWeight),
-    /// Portable `128-byte`-aligned compact `F16`/`BF16` rows when `with-kernels` is disabled.
-    #[cfg(not(feature = "with-kernels"))]
+    /// `128-byte`-aligned compact `F16`/`BF16` rows using L2-cached F16 LUT & 4-row RVV FMA.
     DenseHalf {
         /// Whether stored `u16` values are `BF16` (`true`) or `IEEE 754 F16` (`false`).
         is_bf16: bool,
@@ -1816,7 +2289,8 @@ impl CompactLmHeadMatrix {
                 let (mat, calls) = RepackedTernaryMatrix::from_tensor_counted(view, rows, cols)?;
                 Ok((Self::Ternary(mat), calls))
             }
-            QuantType::F16 | QuantType::BF16 | QuantType::Q8_0 | QuantType::F32 => {
+            QuantType::F16 | QuantType::BF16 => Self::build_dense_half(view, rows, cols),
+            QuantType::Q8_0 | QuantType::F32 => {
                 #[cfg(feature = "with-kernels")]
                 {
                     let repacked = RepackedWeight::from_tensor_with_half_limit(
@@ -1847,6 +2321,68 @@ impl CompactLmHeadMatrix {
         }
     }
 
+    fn build_dense_half(
+        view: &TensorView<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<(Self, u64), K3Error> {
+        let quant = view.quant();
+        let total_rows = BitNetRecipe::matrix_row_col_dims(view, cols, rows)?;
+        let raw = view.as_bytes();
+        let required = total_rows * cols * 2;
+        if raw.len() < required {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: view.name().to_owned(),
+                offset: view.offset(),
+                byte_len: view.byte_len(),
+                buffer_len: raw.len(),
+                reason: format!(
+                    "compact table buffer {} is smaller than required {required} bytes",
+                    raw.len()
+                ),
+            });
+        }
+        if quant == QuantType::F16 {
+            // Warm global F16 LUT at load time so steady-state decode does zero heap allocs.
+            let _ = f16_lm_head_lut();
+        }
+        let blocks_per_row = cols.div_ceil(64);
+        let mut data = vec![Aligned128::zeroed(); rows * blocks_per_row];
+        let copy_row = |r: usize, dst_blocks: &mut [Aligned128]| {
+            let row_u16 = Aligned128::slice_as_u16_mut(dst_blocks);
+            let src_base = r * cols * 2;
+            for (c, dst) in row_u16.iter_mut().enumerate().take(cols) {
+                let off = src_base + c * 2;
+                *dst = u16::from_le_bytes([raw[off], raw[off + 1]]);
+            }
+        };
+        #[cfg(not(miri))]
+        if rows >= 256 {
+            data.par_chunks_mut(blocks_per_row)
+                .enumerate()
+                .for_each(|(r, dst_blocks)| copy_row(r, dst_blocks));
+        } else {
+            for (r, dst_blocks) in data.chunks_exact_mut(blocks_per_row).enumerate() {
+                copy_row(r, dst_blocks);
+            }
+        }
+        #[cfg(miri)]
+        for (r, dst_blocks) in data.chunks_exact_mut(blocks_per_row).enumerate() {
+            copy_row(r, dst_blocks);
+        }
+        Ok((
+            Self::DenseHalf {
+                is_bf16: quant == QuantType::BF16,
+                quant,
+                rows,
+                cols,
+                blocks_per_row,
+                data,
+            },
+            0,
+        ))
+    }
+
     #[cfg(not(feature = "with-kernels"))]
     fn build_portable(
         view: &TensorView<'_>,
@@ -1860,8 +2396,7 @@ impl CompactLmHeadMatrix {
         }
         let total_rows = BitNetRecipe::matrix_row_col_dims(view, cols, rows)?;
         let raw = view.as_bytes();
-        let elem_bytes = if quant == QuantType::F32 { 4 } else { 2 };
-        let required = total_rows * cols * elem_bytes;
+        let required = total_rows * cols * 4;
         if raw.len() < required {
             return Err(K3Error::TensorBoundsError {
                 tensor_name: view.name().to_owned(),
@@ -1874,48 +2409,21 @@ impl CompactLmHeadMatrix {
                 ),
             });
         }
-        if quant == QuantType::F32 {
-            let blocks_per_row = cols.div_ceil(32);
-            let mut data = vec![Aligned128::zeroed(); rows * blocks_per_row];
-            for r in 0..rows {
-                let row_f32 = Aligned128::slice_as_f32_mut(
-                    &mut data[r * blocks_per_row..(r + 1) * blocks_per_row],
-                );
-                let src_base = r * cols * 4;
-                for (c, dst) in row_f32.iter_mut().enumerate().take(cols) {
-                    let off = src_base + c * 4;
-                    let v =
-                        f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                    *dst = if v.is_finite() { v } else { 0.0 };
-                }
-            }
-            return Ok((
-                Self::DenseF32 {
-                    rows,
-                    cols,
-                    blocks_per_row,
-                    data,
-                },
-                0,
-            ));
-        }
-
-        let blocks_per_row = cols.div_ceil(64);
+        let blocks_per_row = cols.div_ceil(32);
         let mut data = vec![Aligned128::zeroed(); rows * blocks_per_row];
         for r in 0..rows {
-            let row_u16 = Aligned128::slice_as_u16_mut(
+            let row_f32 = Aligned128::slice_as_f32_mut(
                 &mut data[r * blocks_per_row..(r + 1) * blocks_per_row],
             );
-            let src_base = r * cols * 2;
-            for (c, dst) in row_u16.iter_mut().enumerate().take(cols) {
-                let off = src_base + c * 2;
-                *dst = u16::from_le_bytes([raw[off], raw[off + 1]]);
+            let src_base = r * cols * 4;
+            for (c, dst) in row_f32.iter_mut().enumerate().take(cols) {
+                let off = src_base + c * 4;
+                let v = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+                *dst = if v.is_finite() { v } else { 0.0 };
             }
         }
         Ok((
-            Self::DenseHalf {
-                is_bf16: quant == QuantType::BF16,
-                quant,
+            Self::DenseF32 {
                 rows,
                 cols,
                 blocks_per_row,
@@ -1931,7 +2439,6 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.quant(),
-            #[cfg(not(feature = "with-kernels"))]
             Self::DenseHalf { quant, .. } => *quant,
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(_) => QuantType::Q8_0,
@@ -1947,8 +2454,9 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.rows(),
+            Self::DenseHalf { rows, .. } => *rows,
             #[cfg(not(feature = "with-kernels"))]
-            Self::DenseHalf { rows, .. } | Self::DenseF32 { rows, .. } => *rows,
+            Self::DenseF32 { rows, .. } => *rows,
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(m) => m.rows(),
             Self::Ternary(m) => m.rows(),
@@ -1961,8 +2469,9 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.cols(),
+            Self::DenseHalf { cols, .. } => *cols,
             #[cfg(not(feature = "with-kernels"))]
-            Self::DenseHalf { cols, .. } | Self::DenseF32 { cols, .. } => *cols,
+            Self::DenseF32 { cols, .. } => *cols,
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(m) => m.cols(),
             Self::Ternary(m) => m.cols(),
@@ -1975,8 +2484,9 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.aligned_bytes(),
+            Self::DenseHalf { data, .. } => data.len() * TILE_BYTES,
             #[cfg(not(feature = "with-kernels"))]
-            Self::DenseHalf { data, .. } | Self::DenseF32 { data, .. } => data.len() * TILE_BYTES,
+            Self::DenseF32 { data, .. } => data.len() * TILE_BYTES,
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(m) => m.aligned_bytes(),
             Self::Ternary(m) => m.aligned_bytes(),
@@ -1989,10 +2499,9 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.payload_ptr(),
+            Self::DenseHalf { data, .. } => data.as_ptr().cast::<u8>(),
             #[cfg(not(feature = "with-kernels"))]
-            Self::DenseHalf { data, .. } | Self::DenseF32 { data, .. } => {
-                data.as_ptr().cast::<u8>()
-            }
+            Self::DenseF32 { data, .. } => data.as_ptr().cast::<u8>(),
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(m) => m.payload_ptr(),
             Self::Ternary(m) => m.payload_ptr(),
@@ -2011,7 +2520,6 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.is_compact_half(),
-            #[cfg(not(feature = "with-kernels"))]
             Self::DenseHalf { .. } => true,
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(_) | Self::DenseF32 { .. } => false,
@@ -2025,10 +2533,11 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => !matches!(w.quant(), QuantType::F32),
+            Self::DenseHalf { .. } => true,
             #[cfg(not(feature = "with-kernels"))]
             Self::DenseF32 { .. } => false,
             #[cfg(not(feature = "with-kernels"))]
-            Self::DenseHalf { .. } | Self::BlockQ8(_) => true,
+            Self::BlockQ8(_) => true,
             Self::Ternary(_) => true,
         }
     }
@@ -2042,7 +2551,6 @@ impl CompactLmHeadMatrix {
         match self {
             #[cfg(feature = "with-kernels")]
             Self::Repacked(w) => w.dequantize_row(row, out),
-            #[cfg(not(feature = "with-kernels"))]
             Self::DenseHalf {
                 is_bf16,
                 rows,
@@ -2169,32 +2677,32 @@ impl CompactLmHeadMatrix {
                     w.gemv_view_rows(chunk, &act_view, row_off..row_off + chunk.len())
                 })
             }
-            #[cfg(not(feature = "with-kernels"))]
             Self::DenseHalf {
                 is_bf16,
                 cols,
                 blocks_per_row,
                 data,
                 ..
-            } => pool.par_for_each_rows(logits, TILE_N, |row_off, chunk| {
-                for (local_r, slot) in chunk.iter_mut().enumerate() {
-                    let r = row_off + local_r;
-                    let row_u16 = Aligned128::slice_as_u16(
-                        &data[r * blocks_per_row..(r + 1) * blocks_per_row],
+            } => {
+                let lut = if *is_bf16 {
+                    None
+                } else {
+                    Some(f16_lm_head_lut())
+                };
+                pool.par_for_each_rows(logits, 64, |row_off, chunk| {
+                    eval_dense_half_chunk(
+                        chunk,
+                        row_off,
+                        *is_bf16,
+                        *cols,
+                        *blocks_per_row,
+                        data,
+                        hidden,
+                        lut,
                     );
-                    let mut sum = 0.0_f32;
-                    for (&bits, &x) in row_u16[..*cols].iter().zip(hidden) {
-                        let w = if *is_bf16 {
-                            BitNetRecipe::convert_bf16(bits)
-                        } else {
-                            BitNetRecipe::convert_f16(bits)
-                        };
-                        sum += w * x;
-                    }
-                    *slot = sum;
-                }
-                Ok(())
-            }),
+                    Ok(())
+                })
+            }
             #[cfg(not(feature = "with-kernels"))]
             Self::BlockQ8(m) => {
                 let x_q = scope.alloc_i8(self.cols())?;
@@ -2776,8 +3284,36 @@ impl BitNetModelCache {
         act_scale: f32,
         a_tiles_i8: &mut [i8],
     ) -> Result<(), K3Error> {
+        let mut prepared = None;
+        self.dispatch_projection_with_a_tiles_shared(
+            weights,
+            name,
+            out,
+            act_i8,
+            act_scale,
+            a_tiles_i8,
+            &mut prepared,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal cache dispatch helper sharing prepacked activation tiles across siblings"
+    )]
+    pub(crate) fn dispatch_projection_with_a_tiles_shared(
+        &mut self,
+        weights: &dyn ModelWeights,
+        name: &str,
+        out: &mut [f32],
+        act_i8: &[i8],
+        act_scale: f32,
+        a_tiles_i8: &mut [i8],
+        prepared_layout: &mut Option<(QuantType, usize)>,
+    ) -> Result<(), K3Error> {
         let view = weights.tensor(name)?;
-        if is_block_repack_quant(view.quant()) {
+        let quant = view.quant();
+        if is_block_repack_quant(quant) {
+            let needs_prepare = *prepared_layout != Some((quant, act_i8.len()));
             if !self.populate_on_miss {
                 let identity = TensorIdentity::from_view(&view);
                 let Self {
@@ -2792,26 +3328,32 @@ impl BitNetModelCache {
                     && entry.matrix.cols() == act_i8.len()
                 {
                     stats.weight_hits += 1;
-                    return entry.matrix.bitlinear_gemv_with_a_tiles_pool(
+                    entry.matrix.bitlinear_gemv_with_prepared_a_tiles_pool(
                         out,
                         act_i8,
                         act_scale,
                         a_tiles_i8,
                         worker_pool,
-                    );
+                        needs_prepare,
+                    )?;
+                    *prepared_layout = Some((quant, act_i8.len()));
+                    return Ok(());
                 }
                 return BitNetRecipe::dispatch_bitlinear(out, &view, act_i8, act_scale);
             }
             if let Some(cached) =
                 self.get_or_repack_projection(name, &view, out.len(), act_i8.len())?
             {
-                return cached.bitlinear_gemv_with_a_tiles_pool(
+                cached.bitlinear_gemv_with_prepared_a_tiles_pool(
                     out,
                     act_i8,
                     act_scale,
                     a_tiles_i8,
                     &self.worker_pool,
-                );
+                    needs_prepare,
+                )?;
+                *prepared_layout = Some((quant, act_i8.len()));
+                return Ok(());
             }
         }
         BitNetRecipe::dispatch_bitlinear(out, &view, act_i8, act_scale)
@@ -3208,8 +3750,43 @@ impl BitNetRecipe {
         act_scale: f32,
         a_tiles_i8: &mut [i8],
     ) -> Result<(), K3Error> {
+        let mut prepared = None;
+        Self::dispatch_proj_with_shared_a_tiles_opt(
+            cache,
+            weights,
+            name,
+            out,
+            act_i8,
+            act_scale,
+            a_tiles_i8,
+            &mut prepared,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal BitNet decode projection helper sharing prepacked activation tiles across siblings"
+    )]
+    pub(crate) fn dispatch_proj_with_shared_a_tiles_opt(
+        cache: Option<&mut BitNetModelCache>,
+        weights: &dyn ModelWeights,
+        name: &str,
+        out: &mut [f32],
+        act_i8: &[i8],
+        act_scale: f32,
+        a_tiles_i8: &mut [i8],
+        prepared_layout: &mut Option<(QuantType, usize)>,
+    ) -> Result<(), K3Error> {
         if let Some(c) = cache {
-            c.dispatch_projection_with_a_tiles(weights, name, out, act_i8, act_scale, a_tiles_i8)
+            c.dispatch_projection_with_a_tiles_shared(
+                weights,
+                name,
+                out,
+                act_i8,
+                act_scale,
+                a_tiles_i8,
+                prepared_layout,
+            )
         } else {
             let view = weights.tensor(name)?;
             Self::dispatch_bitlinear(out, &view, act_i8, act_scale)
@@ -3498,25 +4075,30 @@ mod tests {
     }
 
     fn make_tq1_0_matrix(rows: usize, cols: usize, seed: u8) -> Vec<u8> {
+        const POW3_BE: [u16; 5] = [81, 27, 9, 3, 1];
         let bpr = cols / 256;
-        let mut out = Vec::with_capacity(rows * bpr * 54);
+        let mut out = vec![0_u8; rows * bpr * 54];
         for r in 0..rows {
             for b in 0..bpr {
                 let rem = u8::try_from((r + b) % 4).unwrap_or(0);
                 let scale = f32_to_f16_bits(0.125 + f32::from(rem) * 0.0625);
-                out.extend_from_slice(&scale.to_le_bytes());
-                for p in 0..51 {
-                    let mut val = 0_u8;
-                    let mut pow = 1_u8;
-                    for j in 0..5 {
-                        let code = u8::try_from((r * 7 + b * 3 + p + j + usize::from(seed)) % 3)
-                            .unwrap_or(0);
-                        val += code * pow;
-                        pow = pow.saturating_mul(3);
-                    }
-                    out.push(val);
+                let boff = (r * bpr + b) * 54;
+                let trit = |c: usize| -> u16 {
+                    u16::try_from((r * 7 + b * 3 + c + usize::from(seed)) % 3).unwrap_or(0)
+                };
+                for m in 0..32 {
+                    let q: u16 = (0..5).map(|n| trit(n * 32 + m) * POW3_BE[n]).sum();
+                    out[boff + m] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
                 }
-                out.push(u8::try_from((r + b + usize::from(seed)) % 3).unwrap_or(0));
+                for m in 0..16 {
+                    let q: u16 = (0..5).map(|n| trit(160 + n * 16 + m) * POW3_BE[n]).sum();
+                    out[boff + 32 + m] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
+                }
+                for j in 0..4 {
+                    let q: u16 = (0..4).map(|n| trit(240 + n * 4 + j) * POW3_BE[n]).sum();
+                    out[boff + 48 + j] = u8::try_from((q * 256).div_ceil(243)).unwrap_or(0);
+                }
+                out[boff + 52..boff + 54].copy_from_slice(&scale.to_le_bytes());
             }
         }
         out
@@ -3524,21 +4106,26 @@ mod tests {
 
     fn make_tq2_0_matrix(rows: usize, cols: usize, seed: u8) -> Vec<u8> {
         let bpr = cols / 256;
-        let mut out = Vec::with_capacity(rows * bpr * 66);
+        let mut out = vec![0_u8; rows * bpr * 66];
         for r in 0..rows {
             for b in 0..bpr {
                 let rem = u8::try_from((r + b) % 3).unwrap_or(0);
                 let scale = f32_to_f16_bits(0.25 + f32::from(rem) * 0.125);
-                out.extend_from_slice(&scale.to_le_bytes());
-                for p in 0..64 {
-                    let mut byte = 0_u8;
-                    for k in 0..4 {
-                        let code =
-                            u8::try_from((r * 5 + b + p + k + usize::from(seed)) % 3).unwrap_or(0);
-                        byte |= (code & 0x03) << (k * 2);
+                let boff = (r * bpr + b) * 66;
+                for j_half in 0..2 {
+                    let j = j_half * 32;
+                    for m in 0..32 {
+                        let mut byte = 0_u8;
+                        for l in 0..4 {
+                            let idx = j * 4 + l * 32 + m;
+                            let code = u8::try_from((r * 5 + b + idx + usize::from(seed)) % 3)
+                                .unwrap_or(0);
+                            byte |= (code & 0x03) << (l * 2);
+                        }
+                        out[boff + j + m] = byte;
                     }
-                    out.push(byte);
                 }
+                out[boff + 64..boff + 66].copy_from_slice(&scale.to_le_bytes());
             }
         }
         out
