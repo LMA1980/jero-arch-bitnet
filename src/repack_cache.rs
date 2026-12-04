@@ -2044,10 +2044,11 @@ fn dot_4row_f32_chunk_rvv(
     let d3: f32;
     // SAFETY: Caller guarantees `w0..w3` and `x` each hold at least `rem` readable `f32` elements.
     // All `m4` register groups (`v4:7`, `v8:11`, `v12:15`, `v16:19`, `v20:23`, `v24:27`) are disjoint,
-    // zeroed over full `VLMAX`, accumulated with `tu` (tail-undisturbed), and reduced across `VLMAX`.
+    // zeroed over full `VLMAX` (`vsetvli {vl}, zero, e32, m4` sets `vl = VLMAX` without triggering
+    // `SEW/LMUL` mismatch `vill=1`), accumulated with `tu` (tail-undisturbed), and reduced across `VLMAX`.
     unsafe {
         core::arch::asm!(
-            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
             "vmv.v.i v12, 0",
             "vmv.v.i v16, 0",
             "vmv.v.i v20, 0",
@@ -2073,22 +2074,22 @@ fn dot_4row_f32_chunk_rvv(
             "bnez {rem}, 2b",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.v.i v0, 0",
-            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
             "vfredusum.vs v0, v12, v0",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vfmv.f.s {d0}, v0",
             "vmv.v.i v0, 0",
-            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
             "vfredusum.vs v0, v16, v0",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vfmv.f.s {d1}, v0",
             "vmv.v.i v0, 0",
-            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
             "vfredusum.vs v0, v20, v0",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vfmv.f.s {d2}, v0",
             "vmv.v.i v0, 0",
-            "vsetvli zero, zero, e32, m4, ta, ma",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
             "vfredusum.vs v0, v24, v0",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vfmv.f.s {d3}, v0",
