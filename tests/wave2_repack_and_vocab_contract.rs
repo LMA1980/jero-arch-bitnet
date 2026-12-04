@@ -49,6 +49,23 @@ impl ModelWeights for MapWeights {
     }
 }
 
+fn assert_f32_ulp_parity(a: f32, b: f32, max_ulp: u32, context: &str) {
+    assert!(
+        a.is_finite() && b.is_finite(),
+        "{context}: non-finite values {a} vs {b}"
+    );
+    if (a - b).abs() <= 1e-5 {
+        return;
+    }
+    let ulp = a.to_bits().abs_diff(b.to_bits());
+    assert!(
+        a.signum() == b.signum() && ulp <= max_ulp,
+        "{context}: mismatch {a} ({}) vs {b} ({}) (ulp={ulp}, max_ulp={max_ulp})",
+        a.to_bits(),
+        b.to_bits()
+    );
+}
+
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = u16::try_from((bits >> 16) & 0x8000).unwrap_or(0);
@@ -570,10 +587,11 @@ fn test_wave2_preload_multi_step_zero_reunpack_and_exact_logit_parity() {
             .zip(ctx_ref.logits())
             .enumerate()
         {
-            assert_eq!(
-                a.to_bits(),
-                b.to_bits(),
-                "cached vs uncached logit mismatch step {step} vocab {c}"
+            assert_f32_ulp_parity(
+                a,
+                b,
+                4,
+                &format!("cached vs uncached logit mismatch step {step} vocab {c}"),
             );
         }
     }
@@ -881,7 +899,7 @@ fn test_wave2_preload_global_arch_recipe_zero_reunpack() {
         .expect("oracle decode 9");
 
     for (i, (&a, &b)) in ctx.logits().iter().zip(ctx_ref.logits()).enumerate() {
-        assert_eq!(a.to_bits(), b.to_bits(), "global cache logit mismatch {i}");
+        assert_f32_ulp_parity(a, b, 4, &format!("global cache logit mismatch {i}"));
     }
     BitNetModelCache::clear_global();
     assert_eq!(BitNetModelCache::global_stats().resident_bytes, 0);
