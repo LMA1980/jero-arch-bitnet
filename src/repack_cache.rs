@@ -2021,6 +2021,10 @@ fn f16_lm_head_lut() -> &'static [f32; 65536] {
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row unrolled RVV 1.0 f32 dot-product inline assembly kernel"
+)]
 fn dot_4row_f32_chunk_rvv(
     w0: &[f32],
     w1: &[f32],
