@@ -2021,6 +2021,10 @@ fn f16_lm_head_lut() -> &'static [f32; 65536] {
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row unrolled RVV 1.0 f32 dot-product inline assembly kernel"
+)]
 fn dot_4row_f32_chunk_rvv(
     w0: &[f32],
     w1: &[f32],
@@ -3693,6 +3697,11 @@ impl BitNetModelCache {
     }
 }
 
+std::thread_local! {
+    static TL_BITNET_FALLBACK_WS: std::cell::RefCell<Option<ScratchWorkspace>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Extension methods on [`BitNetRecipe`] wiring [`BitNetModelCache`] and [`BitNetVocabContract`].
 impl BitNetRecipe {
     pub(crate) fn embed_token_streaming(
@@ -3885,7 +3894,38 @@ impl BitNetRecipe {
         let pos = ctx.position();
         let seq_len = pos + 1;
         let has_valid_kv_view = ctx.kv_view_mut().is_some();
-        let mut fallback_ws: ScratchWorkspace;
+        let req_scratch = self.decode_scratch_bytes(seq_len);
+        let run_with_ws = |active_ws: &mut ScratchWorkspace,
+                           logits: &mut [f32],
+                           kv_storage: &mut crate::recipe::KvStorage<'_>|
+         -> Result<(), K3Error> {
+            let mut ckpt = active_ws.checkpoint();
+            let scope = ckpt.workspace().scope();
+            let hidden = scope.alloc_f32_zeroed(self.hidden_dim.max(16))?;
+            self.execute_token_step_with_scratch(
+                token,
+                pos,
+                seq_len,
+                kv_storage,
+                weights,
+                cache.as_deref_mut(),
+                hidden,
+                &scope,
+            )?;
+            match cache {
+                Some(c) => {
+                    c.project_lm_head_with_scope(weights, self, logits, hidden, Some(token), &scope)
+                }
+                None => self.project_lm_head_with_scope(
+                    logits,
+                    hidden,
+                    Some(token),
+                    weights,
+                    None,
+                    &scope,
+                ),
+            }
+        };
         {
             let (logits, mut kv_storage, scratch_opt) = if has_valid_kv_view {
                 let (logits, kv_view, scratch_opt) = ctx.logits_kv_and_scratch_mut();
@@ -3900,42 +3940,21 @@ impl BitNetRecipe {
                 let (logits, kv_raw, scratch_opt) = ctx.buffers_and_scratch_mut();
                 (logits, crate::recipe::KvStorage::Raw(kv_raw), scratch_opt)
             };
-            let active_ws = if let Some(ws) = scratch_opt {
-                ws
+            if let Some(ws) = scratch_opt {
+                run_with_ws(ws, logits, &mut kv_storage)?;
             } else {
-                fallback_ws = ScratchWorkspace::new(self.decode_scratch_bytes(seq_len))?;
-                &mut fallback_ws
-            };
-            let mut ckpt = active_ws.checkpoint();
-            let scope = ckpt.workspace().scope();
-            let hidden = scope.alloc_f32_zeroed(self.hidden_dim.max(16))?;
-            self.execute_token_step_with_scratch(
-                token,
-                pos,
-                seq_len,
-                &mut kv_storage,
-                weights,
-                cache.as_deref_mut(),
-                hidden,
-                &scope,
-            )?;
-            match cache {
-                Some(c) => c.project_lm_head_with_scope(
-                    weights,
-                    self,
-                    logits,
-                    hidden,
-                    Some(token),
-                    &scope,
-                )?,
-                None => self.project_lm_head_with_scope(
-                    logits,
-                    hidden,
-                    Some(token),
-                    weights,
-                    None,
-                    &scope,
-                )?,
+                TL_BITNET_FALLBACK_WS.with(|cell| -> Result<(), K3Error> {
+                    let mut guard = cell.borrow_mut();
+                    let needs_alloc = guard
+                        .as_ref()
+                        .is_none_or(|ws| ws.capacity_bytes() < req_scratch);
+                    if needs_alloc {
+                        *guard = Some(ScratchWorkspace::new(req_scratch)?);
+                    }
+                    let ws = guard.as_mut().expect("fallback BitNet scratch initialized");
+                    ws.reset();
+                    run_with_ws(ws, logits, &mut kv_storage)
+                })?;
             }
         }
         ctx.advance_position(1)?;
