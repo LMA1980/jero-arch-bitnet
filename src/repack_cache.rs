@@ -2044,20 +2044,21 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
     let p3 = b3.as_ptr();
     let px = act.as_ptr();
     let pout = out.as_mut_ptr();
+    let vl: usize = 32;
     // SAFETY: Caller verified `has_vlen_at_least_256()` so `VLMAX(e8, m1) >= 32` and
     // `VLMAX(e16, m2) >= 32`. Each block holds >= 64 readable bytes and `act` holds >= 256 `i8`
     // elements. Accumulators `v8..v15` (`4 x e16,m2`) hold at most `8 * 2 * 127 = 2032` per lane
     // (no overflow). All register groups are disjoint and `v0` is untouched.
     unsafe {
         core::arch::asm!(
-            "vsetivli zero, 32, e16, m2, ta, ma",
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
             "vmv.v.i v8, 0",
             "vmv.v.i v10, 0",
             "vmv.v.i v12, 0",
             "vmv.v.i v14, 0",
             "li t0, 2",
             "2:",
-            "vsetivli zero, 32, e8, m1, ta, ma",
+            "vsetvli zero, {vl}, e8, m1, ta, ma",
             "vle8.v v16, ({p0})",
             "vle8.v v17, ({p1})",
             "vle8.v v18, ({p2})",
@@ -2141,7 +2142,7 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "vmv.v.i v5, 0",
             "vmv.v.i v6, 0",
             "vmv.v.i v7, 0",
-            "vsetivli zero, 32, e16, m2, ta, ma",
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
             "vwredsum.vs v4, v8, v4",
             "vwredsum.vs v5, v10, v5",
             "vwredsum.vs v6, v12, v6",
@@ -2161,6 +2162,7 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             p3 = inout(reg) p3 => _,
             px = inout(reg) px => _,
             pout = in(reg) pout,
+            vl = in(reg) vl,
             out("t0") _,
             out("v4") _,
             out("v5") _,
@@ -2218,18 +2220,19 @@ fn dot_i2_s_4row_rvv(
         let px = act[blk * 128..].as_ptr();
         let rem = chunk_blks;
         let pout = partial.as_mut_ptr();
+        let vl: usize = 32;
         // SAFETY: Caller verified `has_vlen_at_least_256()` so `VLMAX(e8, m1) >= 32` and
         // `VLMAX(e16, m2) >= 32`. `chunk_blks <= 16` guarantees per-lane `i16` sums never exceed
         // `16 * 4 * 2 * 127 = 16,256 < 32,767`. All vector register groups are disjoint.
         unsafe {
             core::arch::asm!(
-                "vsetivli zero, 32, e16, m2, ta, ma",
+                "vsetvli zero, {vl}, e16, m2, ta, ma",
                 "vmv.v.i v8, 0",
                 "vmv.v.i v10, 0",
                 "vmv.v.i v12, 0",
                 "vmv.v.i v14, 0",
                 "2:",
-                "vsetivli zero, 32, e8, m1, ta, ma",
+                "vsetvli zero, {vl}, e8, m1, ta, ma",
                 "vle8.v v16, ({p0})",
                 "vle8.v v17, ({p1})",
                 "vle8.v v18, ({p2})",
@@ -2313,7 +2316,7 @@ fn dot_i2_s_4row_rvv(
                 "vmv.v.i v5, 0",
                 "vmv.v.i v6, 0",
                 "vmv.v.i v7, 0",
-                "vsetivli zero, 32, e16, m2, ta, ma",
+                "vsetvli zero, {vl}, e16, m2, ta, ma",
                 "vwredsum.vs v4, v8, v4",
                 "vwredsum.vs v5, v10, v5",
                 "vwredsum.vs v6, v12, v6",
@@ -2334,6 +2337,7 @@ fn dot_i2_s_4row_rvv(
                 px = inout(reg) px => _,
                 rem = inout(reg) rem => _,
                 pout = in(reg) pout,
+                vl = in(reg) vl,
                 out("t0") _,
                 out("v4") _,
                 out("v5") _,
