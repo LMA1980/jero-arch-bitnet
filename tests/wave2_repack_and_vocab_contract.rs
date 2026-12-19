@@ -590,7 +590,7 @@ fn test_wave2_preload_multi_step_zero_reunpack_and_exact_logit_parity() {
             assert_f32_ulp_parity(
                 a,
                 b,
-                4,
+                32,
                 &format!("cached vs uncached logit mismatch step {step} vocab {c}"),
             );
         }

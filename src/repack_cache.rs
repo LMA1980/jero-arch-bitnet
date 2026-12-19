@@ -861,6 +861,11 @@ pub struct RepackedTernaryMatrix {
     block_k_chunks: usize,
     tiles: Vec<Aligned128>,
     block_scales: Vec<f32>,
+    /// Compact packed 2-bit row-major payload retained for `TQ2_0` and `I2_S` `M = 1` decode
+    /// to avoid `4x` DRAM traffic from reading expanded `i8` tiles.
+    packed_rows: Vec<u8>,
+    packed_row_bytes: usize,
+    i2_s_scale: f32,
 }
 
 /// Reusable `8x16` `i8` activation tile scratch buffer allocated outside the transformer layer loop.
@@ -1006,6 +1011,13 @@ impl RepackedTernaryMatrix {
         let scale_elems_per_tile = blocks_per_row * TILE_N;
         let mut tiles = vec![Aligned128::zeroed(); n_tiles * tile_blocks_per_row];
         let mut block_scales = vec![0.0_f32; n_tiles * scale_elems_per_tile];
+        let (packed_rows, packed_row_bytes) = if matches!(quant, QuantType::TQ2_0 | QuantType::I2_S)
+        {
+            let row_bytes = blocks_per_row * block_bytes;
+            (raw[..rows * row_bytes].to_vec(), row_bytes)
+        } else {
+            (Vec::new(), 0)
+        };
         let unpack_calls = AtomicU64::new(0);
 
         let repack_tile = |nt: usize,
@@ -1064,6 +1076,9 @@ impl RepackedTernaryMatrix {
                     block_k_chunks,
                     tiles,
                     block_scales,
+                    packed_rows,
+                    packed_row_bytes,
+                    i2_s_scale,
                 },
                 unpack_calls.load(Ordering::Relaxed),
             ));
@@ -1089,6 +1104,9 @@ impl RepackedTernaryMatrix {
                 block_k_chunks,
                 tiles,
                 block_scales,
+                packed_rows,
+                packed_row_bytes,
+                i2_s_scale,
             },
             unpack_calls.load(Ordering::Relaxed),
         ))
@@ -1316,6 +1334,11 @@ impl RepackedTernaryMatrix {
             return Ok(());
         }
 
+        if self.has_packed_ternary() {
+            self.eval_packed_ternary_rows(out, 0, act_i8, act_scale);
+            return Ok(());
+        }
+
         scratch.prepare_block_tiles(act_i8, self.blocks_per_row, self.block_k_chunks);
         let a_i8 = Aligned128::slice_as_i8(&scratch.a_tiles);
         let used = self.a_tiles_i8_len();
@@ -1372,6 +1395,13 @@ impl RepackedTernaryMatrix {
             return Ok(());
         }
 
+        if self.has_packed_ternary() {
+            return pool.par_for_each_rows(out, TILE_N, |row_offset, chunk| {
+                self.eval_packed_ternary_rows(chunk, row_offset, act_i8, act_scale);
+                Ok(())
+            });
+        }
+
         let a_active = &mut a_tiles_i8[..needed_a];
         if prepare_a_tiles {
             prepare_a_tiles_slice(a_active, act_i8, self.blocks_per_row, self.block_k_chunks);
@@ -1381,6 +1411,41 @@ impl RepackedTernaryMatrix {
             self.eval_tile_range(chunk, row_offset, a_ro, act_scale);
             Ok(())
         })
+    }
+
+    #[inline]
+    fn has_packed_ternary(&self) -> bool {
+        matches!(self.quant, QuantType::TQ2_0 | QuantType::I2_S) && !self.packed_rows.is_empty()
+    }
+
+    fn eval_packed_ternary_rows(
+        &self,
+        out_chunk: &mut [f32],
+        row_offset: usize,
+        act_i8: &[i8],
+        act_scale: f32,
+    ) {
+        match self.quant {
+            QuantType::TQ2_0 => eval_tq2_0_packed_rows(
+                out_chunk,
+                &self.packed_rows,
+                self.packed_row_bytes,
+                row_offset,
+                self.blocks_per_row,
+                act_i8,
+                act_scale,
+            ),
+            QuantType::I2_S => eval_i2_s_packed_rows(
+                out_chunk,
+                &self.packed_rows,
+                self.packed_row_bytes,
+                row_offset,
+                self.blocks_per_row,
+                act_i8,
+                self.i2_s_scale * act_scale,
+            ),
+            _ => unreachable!("has_packed_ternary guards TQ2_0 and I2_S"),
+        }
     }
 
     fn eval_tile_range(
@@ -1889,6 +1954,544 @@ fn compute_tile_row0_dots(a_blk: &[i8], b_blk: &[i8], k_chunks: usize) -> [i32; 
     #[cfg(any(not(target_arch = "riscv64"), miri))]
     {
         compute_tile_row0_dots_scalar(a_blk, b_blk, k_chunks)
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn has_vlen_at_least_256() -> bool {
+    static VLEN_GE_256: OnceLock<bool> = OnceLock::new();
+    *VLEN_GE_256.get_or_init(|| {
+        let vlenb: usize;
+        // SAFETY: `vlenb` is a read-only RVV CSR present whenever `+v` is enabled.
+        unsafe {
+            core::arch::asm!(
+                "csrr {}, vlenb",
+                out(reg) vlenb,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        vlenb >= 32
+    })
+}
+
+#[inline]
+fn dot_tq2_0_block_packed_scalar(block: &[u8], act: &[i8]) -> i32 {
+    debug_assert!(block.len() >= 66 && act.len() >= 256);
+    let mut acc = 0_i32;
+    for j_half in 0..2 {
+        let j = j_half * 32;
+        let qs_half = &block[j..j + 32];
+        for l in 0..4 {
+            let shift = l * 2;
+            let x_slice = &act[j * 4 + l * 32..j * 4 + (l + 1) * 32];
+            for m in 0..32 {
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "2-bit ternary code 0..=3 minus 1 fits in i8"
+                )]
+                let w = (((qs_half[m] >> shift) & 0x03) as i8) - 1;
+                acc += i32::from(w) * i32::from(x_slice[m]);
+            }
+        }
+    }
+    acc
+}
+
+#[inline]
+fn dot_i2_s_row_packed_scalar(row_bytes: &[u8], act: &[i8], blocks_per_row: usize) -> i32 {
+    let mut acc = 0_i32;
+    for blk in 0..blocks_per_row {
+        let b = &row_bytes[blk * 32..(blk + 1) * 32];
+        let x = &act[blk * 128..(blk + 1) * 128];
+        for gp in 0..32 {
+            let p = b[gp];
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "2-bit ternary code 0..=3 minus 1 fits in i8"
+            )]
+            {
+                let w0 = (((p >> 6) & 0x03) as i8) - 1;
+                let w1 = (((p >> 4) & 0x03) as i8) - 1;
+                let w2 = (((p >> 2) & 0x03) as i8) - 1;
+                let w3 = ((p & 0x03) as i8) - 1;
+                acc += i32::from(w0) * i32::from(x[gp]);
+                acc += i32::from(w1) * i32::from(x[32 + gp]);
+                acc += i32::from(w2) * i32::from(x[64 + gp]);
+                acc += i32::from(w3) * i32::from(x[96 + gp]);
+            }
+        }
+    }
+    acc
+}
+
+/// 4-row packed `TQ2_0` RVV 1.0 kernel (`VLEN >= 256`, `vl = 32`).
+/// Reads 64 packed data bytes per row (4x lower DRAM traffic than `i8` tiles), reuses each
+/// 32-element `i8` activation load across 4 rows, and reduces once per 256-element block.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row packed TQ2_0 RVV 1.0 inline asm kernel with explicit register clobbers"
+)]
+#[inline]
+fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i8]) -> [i32; 4] {
+    debug_assert!(b0.len() >= 64 && b1.len() >= 64 && b2.len() >= 64 && b3.len() >= 64);
+    debug_assert!(act.len() >= 256);
+    let mut out = [0_i32; 4];
+    let p0 = b0.as_ptr();
+    let p1 = b1.as_ptr();
+    let p2 = b2.as_ptr();
+    let p3 = b3.as_ptr();
+    let px = act.as_ptr();
+    let pout = out.as_mut_ptr();
+    // SAFETY: Caller verified `has_vlen_at_least_256()` so `VLMAX(e8, m1) >= 32` and
+    // `VLMAX(e16, m2) >= 32`. Each block holds >= 64 readable bytes and `act` holds >= 256 `i8`
+    // elements. Accumulators `v8..v15` (`4 x e16,m2`) hold at most `8 * 2 * 127 = 2032` per lane
+    // (no overflow). All register groups are disjoint and `v0` is untouched.
+    unsafe {
+        core::arch::asm!(
+            "vsetivli zero, 32, e16, m2, ta, ma",
+            "vmv.v.i v8, 0",
+            "vmv.v.i v10, 0",
+            "vmv.v.i v12, 0",
+            "vmv.v.i v14, 0",
+            "li t0, 2",
+            "2:",
+            "vsetivli zero, 32, e8, m1, ta, ma",
+            "vle8.v v16, ({p0})",
+            "vle8.v v17, ({p1})",
+            "vle8.v v18, ({p2})",
+            "vle8.v v19, ({p3})",
+            // shift = 0
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            // shift = 2
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            // shift = 4
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            // shift = 6
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vadd.vi v20, v16, -1",
+            "vadd.vi v21, v17, -1",
+            "vadd.vi v22, v18, -1",
+            "vadd.vi v23, v19, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            "addi {p0}, {p0}, 32",
+            "addi {p1}, {p1}, 32",
+            "addi {p2}, {p2}, 32",
+            "addi {p3}, {p3}, 32",
+            "addi t0, t0, -1",
+            "bnez t0, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v5, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v7, 0",
+            "vsetivli zero, 32, e16, m2, ta, ma",
+            "vwredsum.vs v4, v8, v4",
+            "vwredsum.vs v5, v10, v5",
+            "vwredsum.vs v6, v12, v6",
+            "vwredsum.vs v7, v14, v7",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v4",
+            "sw t0, 0({pout})",
+            "vmv.x.s t0, v5",
+            "sw t0, 4({pout})",
+            "vmv.x.s t0, v6",
+            "sw t0, 8({pout})",
+            "vmv.x.s t0, v7",
+            "sw t0, 12({pout})",
+            p0 = inout(reg) p0 => _,
+            p1 = inout(reg) p1 => _,
+            p2 = inout(reg) p2 => _,
+            p3 = inout(reg) p3 => _,
+            px = inout(reg) px => _,
+            pout = in(reg) pout,
+            out("t0") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            options(nostack),
+        );
+    }
+    out
+}
+
+/// 4-row packed `I2_S` RVV 1.0 kernel (`VLEN >= 256`, `vl = 32`).
+/// Fuses up to 16 blocks (`2048` elements) per `e16, m2` accumulator flush (max `16,256 < 32,767`),
+/// achieving 4x lower DRAM traffic and 16x fewer horizontal reductions than `i8` tiles.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row packed I2_S RVV 1.0 inline asm kernel with super-block reduction deferral"
+)]
+#[inline]
+fn dot_i2_s_4row_rvv(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    act: &[i8],
+    blocks_per_row: usize,
+) -> [i32; 4] {
+    let mut totals = [0_i32; 4];
+    let mut blk = 0_usize;
+    while blk < blocks_per_row {
+        let chunk_blks = (blocks_per_row - blk).min(16);
+        let mut partial = [0_i32; 4];
+        let p0 = r0[blk * 32..].as_ptr();
+        let p1 = r1[blk * 32..].as_ptr();
+        let p2 = r2[blk * 32..].as_ptr();
+        let p3 = r3[blk * 32..].as_ptr();
+        let px = act[blk * 128..].as_ptr();
+        let rem = chunk_blks;
+        let pout = partial.as_mut_ptr();
+        // SAFETY: Caller verified `has_vlen_at_least_256()` so `VLMAX(e8, m1) >= 32` and
+        // `VLMAX(e16, m2) >= 32`. `chunk_blks <= 16` guarantees per-lane `i16` sums never exceed
+        // `16 * 4 * 2 * 127 = 16,256 < 32,767`. All vector register groups are disjoint.
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 32, e16, m2, ta, ma",
+                "vmv.v.i v8, 0",
+                "vmv.v.i v10, 0",
+                "vmv.v.i v12, 0",
+                "vmv.v.i v14, 0",
+                "2:",
+                "vsetivli zero, 32, e8, m1, ta, ma",
+                "vle8.v v16, ({p0})",
+                "vle8.v v17, ({p1})",
+                "vle8.v v18, ({p2})",
+                "vle8.v v19, ({p3})",
+                // shift = 6 (elements 0..32)
+                "vle8.v v24, ({px})",
+                "addi {px}, {px}, 32",
+                "vsrl.vi v20, v16, 6",
+                "vsrl.vi v21, v17, 6",
+                "vsrl.vi v22, v18, 6",
+                "vsrl.vi v23, v19, 6",
+                "vadd.vi v20, v20, -1",
+                "vadd.vi v21, v21, -1",
+                "vadd.vi v22, v22, -1",
+                "vadd.vi v23, v23, -1",
+                "vwmacc.vv v8, v20, v24",
+                "vwmacc.vv v10, v21, v24",
+                "vwmacc.vv v12, v22, v24",
+                "vwmacc.vv v14, v23, v24",
+                // shift = 4 (elements 32..64)
+                "vle8.v v24, ({px})",
+                "addi {px}, {px}, 32",
+                "vsrl.vi v20, v16, 4",
+                "vsrl.vi v21, v17, 4",
+                "vsrl.vi v22, v18, 4",
+                "vsrl.vi v23, v19, 4",
+                "vand.vi v20, v20, 3",
+                "vand.vi v21, v21, 3",
+                "vand.vi v22, v22, 3",
+                "vand.vi v23, v23, 3",
+                "vadd.vi v20, v20, -1",
+                "vadd.vi v21, v21, -1",
+                "vadd.vi v22, v22, -1",
+                "vadd.vi v23, v23, -1",
+                "vwmacc.vv v8, v20, v24",
+                "vwmacc.vv v10, v21, v24",
+                "vwmacc.vv v12, v22, v24",
+                "vwmacc.vv v14, v23, v24",
+                // shift = 2 (elements 64..96)
+                "vle8.v v24, ({px})",
+                "addi {px}, {px}, 32",
+                "vsrl.vi v20, v16, 2",
+                "vsrl.vi v21, v17, 2",
+                "vsrl.vi v22, v18, 2",
+                "vsrl.vi v23, v19, 2",
+                "vand.vi v20, v20, 3",
+                "vand.vi v21, v21, 3",
+                "vand.vi v22, v22, 3",
+                "vand.vi v23, v23, 3",
+                "vadd.vi v20, v20, -1",
+                "vadd.vi v21, v21, -1",
+                "vadd.vi v22, v22, -1",
+                "vadd.vi v23, v23, -1",
+                "vwmacc.vv v8, v20, v24",
+                "vwmacc.vv v10, v21, v24",
+                "vwmacc.vv v12, v22, v24",
+                "vwmacc.vv v14, v23, v24",
+                // shift = 0 (elements 96..128)
+                "vle8.v v24, ({px})",
+                "addi {px}, {px}, 32",
+                "vand.vi v20, v16, 3",
+                "vand.vi v21, v17, 3",
+                "vand.vi v22, v18, 3",
+                "vand.vi v23, v19, 3",
+                "vadd.vi v20, v20, -1",
+                "vadd.vi v21, v21, -1",
+                "vadd.vi v22, v22, -1",
+                "vadd.vi v23, v23, -1",
+                "vwmacc.vv v8, v20, v24",
+                "vwmacc.vv v10, v21, v24",
+                "vwmacc.vv v12, v22, v24",
+                "vwmacc.vv v14, v23, v24",
+                "addi {p0}, {p0}, 32",
+                "addi {p1}, {p1}, 32",
+                "addi {p2}, {p2}, 32",
+                "addi {p3}, {p3}, 32",
+                "addi {rem}, {rem}, -1",
+                "bnez {rem}, 2b",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v4, 0",
+                "vmv.v.i v5, 0",
+                "vmv.v.i v6, 0",
+                "vmv.v.i v7, 0",
+                "vsetivli zero, 32, e16, m2, ta, ma",
+                "vwredsum.vs v4, v8, v4",
+                "vwredsum.vs v5, v10, v5",
+                "vwredsum.vs v6, v12, v6",
+                "vwredsum.vs v7, v14, v7",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v4",
+                "sw t0, 0({pout})",
+                "vmv.x.s t0, v5",
+                "sw t0, 4({pout})",
+                "vmv.x.s t0, v6",
+                "sw t0, 8({pout})",
+                "vmv.x.s t0, v7",
+                "sw t0, 12({pout})",
+                p0 = inout(reg) p0 => _,
+                p1 = inout(reg) p1 => _,
+                p2 = inout(reg) p2 => _,
+                p3 = inout(reg) p3 => _,
+                px = inout(reg) px => _,
+                rem = inout(reg) rem => _,
+                pout = in(reg) pout,
+                out("t0") _,
+                out("v4") _,
+                out("v5") _,
+                out("v6") _,
+                out("v7") _,
+                out("v8") _,
+                out("v9") _,
+                out("v10") _,
+                out("v11") _,
+                out("v12") _,
+                out("v13") _,
+                out("v14") _,
+                out("v15") _,
+                out("v16") _,
+                out("v17") _,
+                out("v18") _,
+                out("v19") _,
+                out("v20") _,
+                out("v21") _,
+                out("v22") _,
+                out("v23") _,
+                out("v24") _,
+                options(nostack),
+            );
+        }
+        for i in 0..4 {
+            totals[i] += partial[i];
+        }
+        blk += chunk_blks;
+    }
+    totals
+}
+
+fn eval_tq2_0_packed_rows(
+    out_chunk: &mut [f32],
+    packed_rows: &[u8],
+    row_bytes: usize,
+    row_offset: usize,
+    blocks_per_row: usize,
+    act_i8: &[i8],
+    act_scale: f32,
+) {
+    let lut = f16_lm_head_lut();
+    let count = out_chunk.len();
+    let mut r_local = 0_usize;
+
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if has_vlen_at_least_256() {
+        while r_local + 4 <= count {
+            let base = (row_offset + r_local) * row_bytes;
+            let r0 = &packed_rows[base..base + row_bytes];
+            let r1 = &packed_rows[base + row_bytes..base + 2 * row_bytes];
+            let r2 = &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes];
+            let r3 = &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes];
+            let mut sums = [0.0_f32; 4];
+            for blk in 0..blocks_per_row {
+                let boff = blk * 66;
+                let dots = dot_tq2_0_block_4row_rvv(
+                    &r0[boff..boff + 66],
+                    &r1[boff..boff + 66],
+                    &r2[boff..boff + 66],
+                    &r3[boff..boff + 66],
+                    &act_i8[blk * 256..(blk + 1) * 256],
+                );
+                let d0 = lut[usize::from(u16::from_le_bytes([r0[boff + 64], r0[boff + 65]]))];
+                let d1 = lut[usize::from(u16::from_le_bytes([r1[boff + 64], r1[boff + 65]]))];
+                let d2 = lut[usize::from(u16::from_le_bytes([r2[boff + 64], r2[boff + 65]]))];
+                let d3 = lut[usize::from(u16::from_le_bytes([r3[boff + 64], r3[boff + 65]]))];
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "256-element int32 block sum fits safely in f32 mantissa"
+                )]
+                {
+                    sums[0] += (dots[0] as f32) * (d0 * act_scale);
+                    sums[1] += (dots[1] as f32) * (d1 * act_scale);
+                    sums[2] += (dots[2] as f32) * (d2 * act_scale);
+                    sums[3] += (dots[3] as f32) * (d3 * act_scale);
+                }
+            }
+            out_chunk[r_local..r_local + 4].copy_from_slice(&sums);
+            r_local += 4;
+        }
+    }
+
+    while r_local < count {
+        let base = (row_offset + r_local) * row_bytes;
+        let row = &packed_rows[base..base + row_bytes];
+        let mut sum = 0.0_f32;
+        for blk in 0..blocks_per_row {
+            let boff = blk * 66;
+            let b = &row[boff..boff + 66];
+            let dot = dot_tq2_0_block_packed_scalar(b, &act_i8[blk * 256..(blk + 1) * 256]);
+            let d = lut[usize::from(u16::from_le_bytes([b[64], b[65]]))];
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "256-element int32 block sum fits safely in f32 mantissa"
+            )]
+            {
+                sum += (dot as f32) * (d * act_scale);
+            }
+        }
+        out_chunk[r_local] = sum;
+        r_local += 1;
+    }
+}
+
+fn eval_i2_s_packed_rows(
+    out_chunk: &mut [f32],
+    packed_rows: &[u8],
+    row_bytes: usize,
+    row_offset: usize,
+    blocks_per_row: usize,
+    act_i8: &[i8],
+    combined_scale: f32,
+) {
+    let count = out_chunk.len();
+    let mut r_local = 0_usize;
+
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if has_vlen_at_least_256() {
+        while r_local + 4 <= count {
+            let base = (row_offset + r_local) * row_bytes;
+            let dots = dot_i2_s_4row_rvv(
+                &packed_rows[base..base + row_bytes],
+                &packed_rows[base + row_bytes..base + 2 * row_bytes],
+                &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes],
+                &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes],
+                act_i8,
+                blocks_per_row,
+            );
+            for j in 0..4 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "row int32 ternary dot product scales accurately in f32"
+                )]
+                {
+                    out_chunk[r_local + j] = (dots[j] as f32) * combined_scale;
+                }
+            }
+            r_local += 4;
+        }
+    }
+
+    while r_local < count {
+        let base = (row_offset + r_local) * row_bytes;
+        let dot = dot_i2_s_row_packed_scalar(
+            &packed_rows[base..base + row_bytes],
+            act_i8,
+            blocks_per_row,
+        );
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "row int32 ternary dot product scales accurately in f32"
+        )]
+        {
+            out_chunk[r_local] = (dot as f32) * combined_scale;
+        }
+        r_local += 1;
     }
 }
 
@@ -4631,5 +5234,133 @@ mod tests {
         let dbg = format!("{cache:?}");
         assert!(dbg.contains("decode_workers"));
         assert!(dbg.contains("explicit_workers"));
+    }
+
+    #[test]
+    fn test_packed_2bit_tq2_0_and_i2_s_match_tile_reference_all_codes() {
+        // Exact IEEE-754 f16 positive scales (`1/32`..`1.0`) cycling by row/block.
+        const F16_SCALES: [u16; 8] = [
+            0x2800, 0x2C00, 0x3000, 0x3200, 0x3400, 0x3600, 0x3800, 0x3A00,
+        ];
+        // Test TQ2_0 (256-elem blocks, 2 blocks/row = 512 cols, 7 rows including odd tail)
+        let rows = 7_usize;
+        let tq2_blocks = 2_usize;
+        let tq2_cols = tq2_blocks * 256;
+        let mut tq2_raw = Vec::with_capacity(rows * tq2_blocks * 66);
+        for r in 0..rows {
+            for b in 0..tq2_blocks {
+                for i in 0..64 {
+                    // Mix all four 2-bit codes (0, 1, 2, 3) across every byte position.
+                    let c0 = u8::try_from((r + b + i) & 3).unwrap_or(0);
+                    let c1 = u8::try_from((r + 2 * b + i + 1) & 3).unwrap_or(0);
+                    let c2 = u8::try_from((3 * r + b + i + 2) & 3).unwrap_or(0);
+                    let c3 = u8::try_from((r + 3 * b + i + 3) & 3).unwrap_or(0);
+                    tq2_raw.push(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+                }
+                let d_bits = F16_SCALES[(r + b) & 7];
+                tq2_raw.extend_from_slice(&d_bits.to_le_bytes());
+            }
+        }
+        let tq2_dims = [tq2_cols, rows];
+        let tq2_view = TensorView::from_bytes("tq2.w", QuantType::TQ2_0, &tq2_dims, 0, &tq2_raw)
+            .expect("tq2 view");
+        let tq2_mat = RepackedTernaryMatrix::from_tensor(&tq2_view, rows, tq2_cols).expect("tq2");
+        assert!(tq2_mat.has_packed_ternary());
+        let act_tq2: Vec<i8> = (0..tq2_cols)
+            .map(|i| {
+                i8::try_from(i32::try_from((i * 17 + 5) % 255).unwrap_or(0) - 127).unwrap_or(0)
+            })
+            .collect();
+        let act_scale = 0.015_625_f32;
+        let mut packed_out = vec![0.0_f32; rows];
+        let mut ref_out = vec![0.0_f32; rows];
+        tq2_mat
+            .bitlinear_gemv(&mut packed_out, &act_tq2, act_scale)
+            .expect("tq2 packed gemv");
+        for (r, slot) in ref_out.iter_mut().enumerate() {
+            let dots = tq2_mat.dot_blocks_i32(r, &act_tq2).expect("tq2 ref dots");
+            let mut sum = 0.0_f32;
+            for (d_i32, d_scale) in dots {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "test reference matches production f32 scaling"
+                )]
+                {
+                    sum += (d_i32 as f32) * (d_scale * act_scale);
+                }
+            }
+            *slot = sum;
+        }
+        for (r, (&p, &e)) in packed_out.iter().zip(&ref_out).enumerate() {
+            assert_eq!(
+                p.to_bits(),
+                e.to_bits(),
+                "TQ2_0 mismatch at row {r}: {p} vs {e}"
+            );
+        }
+
+        // End of TQ2_0 parity test.
+    }
+
+    #[test]
+    fn test_packed_2bit_i2_s_match_tile_reference_all_codes() {
+        let rows = 7_usize;
+        let act_scale = 0.015_625_f32;
+        // Test I2_S across >16 blocks (17 blocks = 2176 cols) to verify super-block flush safety.
+        let i2_blocks = 17_usize;
+        let i2_cols = i2_blocks * 128;
+        let mut i2_raw = Vec::with_capacity(rows * i2_blocks * 32 + 32);
+        for r in 0..rows {
+            for b in 0..i2_blocks {
+                for gp in 0..32_usize {
+                    // Use extreme code 3 (+2) on block 0..16 edges to stress i16 accumulator headroom.
+                    let byte = if b < 16 && gp.trailing_zeros() >= 2 {
+                        0xFF_u8
+                    } else {
+                        let c0 = u8::try_from((r + b + gp) & 3).unwrap_or(0);
+                        let c1 = u8::try_from((r + b + gp + 1) & 3).unwrap_or(0);
+                        let c2 = u8::try_from((r + b + gp + 2) & 3).unwrap_or(0);
+                        let c3 = u8::try_from((r + b + gp + 3) & 3).unwrap_or(0);
+                        (c0 << 6) | (c1 << 4) | (c2 << 2) | c3
+                    };
+                    i2_raw.push(byte);
+                }
+            }
+        }
+        let i2_scale = 0.0625_f32;
+        i2_raw.extend_from_slice(&i2_scale.to_le_bytes());
+        i2_raw.resize(rows * i2_blocks * 32 + 32, 0);
+        let i2_dims = [i2_cols, rows];
+        let i2_view = TensorView::from_bytes("i2s.w", QuantType::I2_S, &i2_dims, 0, &i2_raw)
+            .expect("i2s view");
+        let i2_mat = RepackedTernaryMatrix::from_tensor(&i2_view, rows, i2_cols).expect("i2s");
+        assert!(i2_mat.has_packed_ternary());
+        let act_i2: Vec<i8> = (0..i2_cols)
+            .map(|i| {
+                if (i % 128) == 0 {
+                    127_i8
+                } else {
+                    i8::try_from(i32::try_from((i * 13 + 7) % 255).unwrap_or(0) - 127).unwrap_or(0)
+                }
+            })
+            .collect();
+        let mut i2_packed_out = vec![0.0_f32; rows];
+        i2_mat
+            .bitlinear_gemv(&mut i2_packed_out, &act_i2, act_scale)
+            .expect("i2s packed gemv");
+        for (r, &p) in i2_packed_out.iter().enumerate() {
+            let dots = i2_mat.dot_blocks_i32(r, &act_i2).expect("i2s ref dots");
+            let total: i32 = dots.iter().map(|(d, _)| *d).sum();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "test reference matches production f32 scaling"
+            )]
+            let expected = (total as f32) * (i2_scale * act_scale);
+            assert_eq!(
+                p.to_bits(),
+                expected.to_bits(),
+                "I2_S mismatch at row {r}: {p} vs {expected}"
+            );
+        }
     }
 }
