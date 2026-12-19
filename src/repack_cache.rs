@@ -2025,45 +2025,61 @@ fn dot_i2_s_row_packed_scalar(row_bytes: &[u8], act: &[i8], blocks_per_row: usiz
     acc
 }
 
-/// 4-row packed `TQ2_0` RVV 1.0 kernel (`VLEN >= 256`, `vl = 32`).
-/// Reads 64 packed data bytes per row (4x lower DRAM traffic than `i8` tiles), reuses each
-/// 32-element `i8` activation load across 4 rows, and reduces once per 256-element block.
+/// Fused 4-row packed `TQ2_0` RVV 1.0 kernel (`VLEN >= 256`, `vl = 32`).
+/// Loops across all `blocks_per_row` blocks inside a single call with unrolled halves,
+/// hoisting `vl` and `act_scale`, reducing once per 256-element block, and scaling via `flw`
+/// from the L1/L2-resident `f16` LUT straight into float accumulators.
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[expect(
     clippy::too_many_lines,
-    reason = "4-row packed TQ2_0 RVV 1.0 inline asm kernel with explicit register clobbers"
+    clippy::too_many_arguments,
+    reason = "fused 4-row packed TQ2_0 RVV 1.0 row loop with explicit register clobbers"
 )]
 #[inline]
-fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i8]) -> [i32; 4] {
-    debug_assert!(b0.len() >= 64 && b1.len() >= 64 && b2.len() >= 64 && b3.len() >= 64);
-    debug_assert!(act.len() >= 256);
-    let mut out = [0_i32; 4];
-    let p0 = b0.as_ptr();
-    let p1 = b1.as_ptr();
-    let p2 = b2.as_ptr();
-    let p3 = b3.as_ptr();
+fn dot_tq2_0_4row_rvv(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    act: &[i8],
+    blocks_per_row: usize,
+    lut: &[f32; 65536],
+    act_scale: f32,
+) -> [f32; 4] {
+    if blocks_per_row == 0 {
+        return [0.0_f32; 4];
+    }
+    let p0 = r0.as_ptr();
+    let p1 = r1.as_ptr();
+    let p2 = r2.as_ptr();
+    let p3 = r3.as_ptr();
     let px = act.as_ptr();
-    let pout = out.as_mut_ptr();
+    let lut_ptr = lut.as_ptr();
+    let rem = blocks_per_row;
     let vl: usize = 32;
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
     // SAFETY: Caller verified `has_vlen_at_least_256()` so `VLMAX(e8, m1) >= 32` and
-    // `VLMAX(e16, m2) >= 32`. Each block holds >= 64 readable bytes and `act` holds >= 256 `i8`
-    // elements. Accumulators `v8..v15` (`4 x e16,m2`) hold at most `8 * 2 * 127 = 2032` per lane
-    // (no overflow). All register groups are disjoint and `v0` is untouched.
+    // `VLMAX(e16, m2) >= 32`. Each row holds `blocks_per_row * 66` readable bytes, `act` holds
+    // `blocks_per_row * 256` `i8` elements, and `lut` holds `65536` `f32` elements (indexed by
+    // zero-extended `lhu` `0..=65535`). Accumulators `v8..v15` (`4 x e16,m2`) hold at most
+    // `8 * 2 * 127 = 2032` per lane (no overflow). All register groups are disjoint and `v0` untouched.
     unsafe {
         core::arch::asm!(
+            "3:",
             "vsetvli zero, {vl}, e16, m2, ta, ma",
             "vmv.v.i v8, 0",
             "vmv.v.i v10, 0",
             "vmv.v.i v12, 0",
             "vmv.v.i v14, 0",
-            "li t0, 2",
-            "2:",
             "vsetvli zero, {vl}, e8, m1, ta, ma",
+            // --- j_half = 0 (bytes 0..32, elems 0..128) ---
             "vle8.v v16, ({p0})",
             "vle8.v v17, ({p1})",
             "vle8.v v18, ({p2})",
             "vle8.v v19, ({p3})",
-            // shift = 0
             "vle8.v v24, ({px})",
             "addi {px}, {px}, 32",
             "vand.vi v20, v16, 3",
@@ -2078,7 +2094,6 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "vwmacc.vv v10, v21, v24",
             "vwmacc.vv v12, v22, v24",
             "vwmacc.vv v14, v23, v24",
-            // shift = 2
             "vsrl.vi v16, v16, 2",
             "vsrl.vi v17, v17, 2",
             "vsrl.vi v18, v18, 2",
@@ -2097,7 +2112,6 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "vwmacc.vv v10, v21, v24",
             "vwmacc.vv v12, v22, v24",
             "vwmacc.vv v14, v23, v24",
-            // shift = 4
             "vsrl.vi v16, v16, 2",
             "vsrl.vi v17, v17, 2",
             "vsrl.vi v18, v18, 2",
@@ -2116,7 +2130,6 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "vwmacc.vv v10, v21, v24",
             "vwmacc.vv v12, v22, v24",
             "vwmacc.vv v14, v23, v24",
-            // shift = 6
             "vsrl.vi v16, v16, 2",
             "vsrl.vi v17, v17, 2",
             "vsrl.vi v18, v18, 2",
@@ -2135,8 +2148,76 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "addi {p1}, {p1}, 32",
             "addi {p2}, {p2}, 32",
             "addi {p3}, {p3}, 32",
-            "addi t0, t0, -1",
-            "bnez t0, 2b",
+            // --- j_half = 1 (bytes 32..64, elems 128..256) ---
+            "vle8.v v16, ({p0})",
+            "vle8.v v17, ({p1})",
+            "vle8.v v18, ({p2})",
+            "vle8.v v19, ({p3})",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vand.vi v20, v16, 3",
+            "vand.vi v21, v17, 3",
+            "vand.vi v22, v18, 3",
+            "vand.vi v23, v19, 3",
+            "vadd.vi v20, v20, -1",
+            "vadd.vi v21, v21, -1",
+            "vadd.vi v22, v22, -1",
+            "vadd.vi v23, v23, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            "vsrl.vi v16, v16, 2",
+            "vsrl.vi v17, v17, 2",
+            "vsrl.vi v18, v18, 2",
+            "vsrl.vi v19, v19, 2",
+            "vle8.v v24, ({px})",
+            "addi {px}, {px}, 32",
+            "vadd.vi v20, v16, -1",
+            "vadd.vi v21, v17, -1",
+            "vadd.vi v22, v18, -1",
+            "vadd.vi v23, v19, -1",
+            "vwmacc.vv v8, v20, v24",
+            "vwmacc.vv v10, v21, v24",
+            "vwmacc.vv v12, v22, v24",
+            "vwmacc.vv v14, v23, v24",
+            // Reduce once per 256-elem block and accumulate scaled f32 sums.
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.v.i v4, 0",
             "vmv.v.i v5, 0",
@@ -2149,21 +2230,55 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             "vwredsum.vs v7, v14, v7",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.x.s t0, v4",
-            "sw t0, 0({pout})",
+            "lhu t1, 32({p0})",
+            "addi {p0}, {p0}, 34",
+            "slli t1, t1, 2",
+            "add t1, {lut}, t1",
+            "flw {ft0}, 0(t1)",
+            "fcvt.s.w {ft1}, t0",
+            "fmadd.s {s0}, {ft1}, {ft0}, {s0}",
             "vmv.x.s t0, v5",
-            "sw t0, 4({pout})",
+            "lhu t1, 32({p1})",
+            "addi {p1}, {p1}, 34",
+            "slli t1, t1, 2",
+            "add t1, {lut}, t1",
+            "flw {ft0}, 0(t1)",
+            "fcvt.s.w {ft1}, t0",
+            "fmadd.s {s1}, {ft1}, {ft0}, {s1}",
             "vmv.x.s t0, v6",
-            "sw t0, 8({pout})",
+            "lhu t1, 32({p2})",
+            "addi {p2}, {p2}, 34",
+            "slli t1, t1, 2",
+            "add t1, {lut}, t1",
+            "flw {ft0}, 0(t1)",
+            "fcvt.s.w {ft1}, t0",
+            "fmadd.s {s2}, {ft1}, {ft0}, {s2}",
             "vmv.x.s t0, v7",
-            "sw t0, 12({pout})",
+            "lhu t1, 32({p3})",
+            "addi {p3}, {p3}, 34",
+            "slli t1, t1, 2",
+            "add t1, {lut}, t1",
+            "flw {ft0}, 0(t1)",
+            "fcvt.s.w {ft1}, t0",
+            "fmadd.s {s3}, {ft1}, {ft0}, {s3}",
+            "addi {rem}, {rem}, -1",
+            "bnez {rem}, 3b",
             p0 = inout(reg) p0 => _,
             p1 = inout(reg) p1 => _,
             p2 = inout(reg) p2 => _,
             p3 = inout(reg) p3 => _,
             px = inout(reg) px => _,
-            pout = in(reg) pout,
+            rem = inout(reg) rem => _,
             vl = in(reg) vl,
+            lut = in(reg) lut_ptr,
+            s0 = inout(freg) s0,
+            s1 = inout(freg) s1,
+            s2 = inout(freg) s2,
+            s3 = inout(freg) s3,
+            ft0 = out(freg) _,
+            ft1 = out(freg) _,
             out("t0") _,
+            out("t1") _,
             out("v4") _,
             out("v5") _,
             out("v6") _,
@@ -2188,7 +2303,12 @@ fn dot_tq2_0_block_4row_rvv(b0: &[u8], b1: &[u8], b2: &[u8], b3: &[u8], act: &[i
             options(nostack),
         );
     }
-    out
+    [
+        s0 * act_scale,
+        s1 * act_scale,
+        s2 * act_scale,
+        s3 * act_scale,
+    ]
 }
 
 /// 4-row packed `I2_S` RVV 1.0 kernel (`VLEN >= 256`, `vl = 32`).
@@ -2388,35 +2508,16 @@ fn eval_tq2_0_packed_rows(
     if has_vlen_at_least_256() {
         while r_local + 4 <= count {
             let base = (row_offset + r_local) * row_bytes;
-            let r0 = &packed_rows[base..base + row_bytes];
-            let r1 = &packed_rows[base + row_bytes..base + 2 * row_bytes];
-            let r2 = &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes];
-            let r3 = &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes];
-            let mut sums = [0.0_f32; 4];
-            for blk in 0..blocks_per_row {
-                let boff = blk * 66;
-                let dots = dot_tq2_0_block_4row_rvv(
-                    &r0[boff..boff + 66],
-                    &r1[boff..boff + 66],
-                    &r2[boff..boff + 66],
-                    &r3[boff..boff + 66],
-                    &act_i8[blk * 256..(blk + 1) * 256],
-                );
-                let d0 = lut[usize::from(u16::from_le_bytes([r0[boff + 64], r0[boff + 65]]))];
-                let d1 = lut[usize::from(u16::from_le_bytes([r1[boff + 64], r1[boff + 65]]))];
-                let d2 = lut[usize::from(u16::from_le_bytes([r2[boff + 64], r2[boff + 65]]))];
-                let d3 = lut[usize::from(u16::from_le_bytes([r3[boff + 64], r3[boff + 65]]))];
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "256-element int32 block sum fits safely in f32 mantissa"
-                )]
-                {
-                    sums[0] += (dots[0] as f32) * (d0 * act_scale);
-                    sums[1] += (dots[1] as f32) * (d1 * act_scale);
-                    sums[2] += (dots[2] as f32) * (d2 * act_scale);
-                    sums[3] += (dots[3] as f32) * (d3 * act_scale);
-                }
-            }
+            let sums = dot_tq2_0_4row_rvv(
+                &packed_rows[base..base + row_bytes],
+                &packed_rows[base + row_bytes..base + 2 * row_bytes],
+                &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes],
+                &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes],
+                act_i8,
+                blocks_per_row,
+                lut,
+                act_scale,
+            );
             out_chunk[r_local..r_local + 4].copy_from_slice(&sums);
             r_local += 4;
         }
@@ -2626,37 +2727,41 @@ fn f16_lm_head_lut() -> &'static [f32; 65536] {
     })
 }
 
+/// Pure baseline RVV 1.0 (`+v`, no `Zvfh` required) 4-row `F16` dot product.
+/// Converts `u16` IEEE-754 binary16 straight in vector registers with exact handling for
+/// `±0.0`, subnormals, normal extrema, `±inf`, and `NaN` (matching `BitNetRecipe::convert_f16`).
+/// Eliminates scalar 256 KiB LUT gathers, stack staging buffers, and 90% of horizontal reductions.
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
 #[expect(
     clippy::too_many_lines,
-    reason = "4-row unrolled RVV 1.0 f32 dot-product inline assembly kernel"
+    reason = "4-row in-register RVV 1.0 F16->F32 dot-product kernel with explicit clobbers"
 )]
-fn dot_4row_f32_chunk_rvv(
-    w0: &[f32],
-    w1: &[f32],
-    w2: &[f32],
-    w3: &[f32],
-    x: &[f32],
-    acc: &mut [f32; 4],
-) {
+fn dot_4row_f16_rvv(w0: &[u16], w1: &[u16], w2: &[u16], w3: &[u16], x: &[f32]) -> [f32; 4] {
     let rem = x.len();
     if rem == 0 {
-        return;
+        return [0.0_f32; 4];
     }
+    debug_assert!(w0.len() >= rem && w1.len() >= rem && w2.len() >= rem && w3.len() >= rem);
     let pw0 = w0.as_ptr();
     let pw1 = w1.as_ptr();
     let pw2 = w2.as_ptr();
     let pw3 = w3.as_ptr();
     let px = x.as_ptr();
+    let abs_mask: usize = 0x7FFF;
+    let sub_limit: usize = 0x0400;
+    let max_normal: usize = 0x7BFF;
+    let exp_bias: usize = 0x3800_0000;
+    let clamped_val: usize = 0x3D80_0000;
+    let f2m24: f32 = 1.0_f32 / 16_777_216.0_f32;
     let d0: f32;
     let d1: f32;
     let d2: f32;
     let d3: f32;
-    // SAFETY: Caller guarantees `w0..w3` and `x` each hold at least `rem` readable `f32` elements.
-    // All `m4` register groups (`v4:7`, `v8:11`, `v12:15`, `v16:19`, `v20:23`, `v24:27`) are disjoint,
-    // zeroed over full `VLMAX` (`vsetvli {vl}, zero, e32, m4` sets `vl = VLMAX` without triggering
-    // `SEW/LMUL` mismatch `vill=1`), accumulated with `tu` (tail-undisturbed), and reduced across `VLMAX`.
+    // SAFETY: Caller guarantees `w0..w3` hold `>= rem` `u16` elements and `x` holds `>= rem`
+    // `f32` elements. All `m4` groups (`v4:7`, `v8:11`, `v12:15`, `v16:19`, `v20:23`, `v24:27`,
+    // `v28:31`) are %4-aligned and disjoint from mask registers `v0..v3`.
+    // Accumulators are zeroed across full `VLMAX` and accumulated with `tu, mu`.
     unsafe {
         core::arch::asm!(
             "vsetvli {vl}, zero, e32, m4, ta, ma",
@@ -2665,22 +2770,317 @@ fn dot_4row_f32_chunk_rvv(
             "vmv.v.i v20, 0",
             "vmv.v.i v24, 0",
             "2:",
-            "vsetvli {vl}, {rem}, e32, m4, tu, ma",
-            "vle32.v v8, ({px})",
-            "vle32.v v4, ({pw0})",
-            "vfmacc.vv v12, v8, v4",
-            "vle32.v v4, ({pw1})",
-            "vfmacc.vv v16, v8, v4",
-            "vle32.v v4, ({pw2})",
-            "vfmacc.vv v20, v8, v4",
-            "vle32.v v4, ({pw3})",
-            "vfmacc.vv v24, v8, v4",
-            "slli {step}, {vl}, 2",
-            "add {px}, {px}, {step}",
+            // --- row 0 + load shared x ---
+            "vsetvli {vl}, {rem}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw0})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vle32.v v28, ({px})",
+            "vzext.vf2 v8, v4",
+            "vsrl.vi v4, v8, 15",
+            "vsll.vi v4, v4, 31",
+            "vand.vx v8, v8, {c7fff}",
+            "vmsltu.vx v0, v8, {c0400}",
+            "vmsgtu.vx v1, v8, {c7bff}",
+            "vmor.mm v2, v0, v1",
+            "vcpop.m {tmp}, v2",
+            "bnez {tmp}, 10f",
+            "vsll.vi v8, v8, 13",
+            "vadd.vx v8, v8, {c3800}",
+            "vor.vv v8, v8, v4",
+            "j 11f",
+            "10:",
+            "vmnor.mm v3, v0, v1",
+            "vfcvt.f.xu.v v8, v8, v0.t",
+            "vfmul.vf v8, v8, {f2m24}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v3",
+            "vsll.vi v8, v8, 13, v0.t",
+            "vadd.vx v8, v8, {c3800}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v1",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "11:",
+            "vfmacc.vv v12, v28, v8",
+            // --- row 1 ---
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw1})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsrl.vi v4, v8, 15",
+            "vsll.vi v4, v4, 31",
+            "vand.vx v8, v8, {c7fff}",
+            "vmsltu.vx v0, v8, {c0400}",
+            "vmsgtu.vx v1, v8, {c7bff}",
+            "vmor.mm v2, v0, v1",
+            "vcpop.m {tmp}, v2",
+            "bnez {tmp}, 20f",
+            "vsll.vi v8, v8, 13",
+            "vadd.vx v8, v8, {c3800}",
+            "vor.vv v8, v8, v4",
+            "j 21f",
+            "20:",
+            "vmnor.mm v3, v0, v1",
+            "vfcvt.f.xu.v v8, v8, v0.t",
+            "vfmul.vf v8, v8, {f2m24}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v3",
+            "vsll.vi v8, v8, 13, v0.t",
+            "vadd.vx v8, v8, {c3800}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v1",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "21:",
+            "vfmacc.vv v16, v28, v8",
+            // --- row 2 ---
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw2})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsrl.vi v4, v8, 15",
+            "vsll.vi v4, v4, 31",
+            "vand.vx v8, v8, {c7fff}",
+            "vmsltu.vx v0, v8, {c0400}",
+            "vmsgtu.vx v1, v8, {c7bff}",
+            "vmor.mm v2, v0, v1",
+            "vcpop.m {tmp}, v2",
+            "bnez {tmp}, 30f",
+            "vsll.vi v8, v8, 13",
+            "vadd.vx v8, v8, {c3800}",
+            "vor.vv v8, v8, v4",
+            "j 31f",
+            "30:",
+            "vmnor.mm v3, v0, v1",
+            "vfcvt.f.xu.v v8, v8, v0.t",
+            "vfmul.vf v8, v8, {f2m24}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v3",
+            "vsll.vi v8, v8, 13, v0.t",
+            "vadd.vx v8, v8, {c3800}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v1",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "31:",
+            "vfmacc.vv v20, v28, v8",
+            // --- row 3 ---
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw3})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsrl.vi v4, v8, 15",
+            "vsll.vi v4, v4, 31",
+            "vand.vx v8, v8, {c7fff}",
+            "vmsltu.vx v0, v8, {c0400}",
+            "vmsgtu.vx v1, v8, {c7bff}",
+            "vmor.mm v2, v0, v1",
+            "vcpop.m {tmp}, v2",
+            "bnez {tmp}, 40f",
+            "vsll.vi v8, v8, 13",
+            "vadd.vx v8, v8, {c3800}",
+            "vor.vv v8, v8, v4",
+            "j 41f",
+            "40:",
+            "vmnor.mm v3, v0, v1",
+            "vfcvt.f.xu.v v8, v8, v0.t",
+            "vfmul.vf v8, v8, {f2m24}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v3",
+            "vsll.vi v8, v8, 13, v0.t",
+            "vadd.vx v8, v8, {c3800}, v0.t",
+            "vor.vv v8, v8, v4, v0.t",
+            "vmv1r.v v0, v1",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "41:",
+            "vfmacc.vv v24, v28, v8",
+            // Advance pointers (`u16` by 2*vl, `f32` by 4*vl)
+            "slli {step}, {vl}, 1",
             "add {pw0}, {pw0}, {step}",
             "add {pw1}, {pw1}, {step}",
             "add {pw2}, {pw2}, {step}",
             "add {pw3}, {pw3}, {step}",
+            "slli {step}, {step}, 1",
+            "add {px}, {px}, {step}",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            // Single horizontal reduction per row across full VLMAX.
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v12, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d0}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v16, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d1}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v20, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d2}, v0",
+            "vmv.v.i v0, 0",
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
+            "vfredusum.vs v0, v24, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {d3}, v0",
+            pw0 = inout(reg) pw0 => _,
+            pw1 = inout(reg) pw1 => _,
+            pw2 = inout(reg) pw2 => _,
+            pw3 = inout(reg) pw3 => _,
+            px = inout(reg) px => _,
+            rem = inout(reg) rem => _,
+            vl = out(reg) _,
+            step = out(reg) _,
+            tmp = out(reg) _,
+            c7fff = in(reg) abs_mask,
+            c0400 = in(reg) sub_limit,
+            c7bff = in(reg) max_normal,
+            c3800 = in(reg) exp_bias,
+            c3d80 = in(reg) clamped_val,
+            f2m24 = in(freg) f2m24,
+            d0 = out(freg) d0,
+            d1 = out(freg) d1,
+            d2 = out(freg) d2,
+            d3 = out(freg) d3,
+            out("v0") _,
+            out("v1") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
+            options(nostack),
+        );
+    }
+    [d0, d1, d2, d3]
+}
+
+/// Pure baseline RVV 1.0 (`+v`) 4-row `BF16` dot product with exact `exp == 0xFF` sanitization.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row in-register RVV 1.0 BF16->F32 dot-product kernel with explicit clobbers"
+)]
+fn dot_4row_bf16_rvv(w0: &[u16], w1: &[u16], w2: &[u16], w3: &[u16], x: &[f32]) -> [f32; 4] {
+    let rem = x.len();
+    if rem == 0 {
+        return [0.0_f32; 4];
+    }
+    debug_assert!(w0.len() >= rem && w1.len() >= rem && w2.len() >= rem && w3.len() >= rem);
+    let pw0 = w0.as_ptr();
+    let pw1 = w1.as_ptr();
+    let pw2 = w2.as_ptr();
+    let pw3 = w3.as_ptr();
+    let px = x.as_ptr();
+    let c00ff: usize = 0x00FF;
+    let c3d80: usize = 0x3D80_0000;
+    let d0: f32;
+    let d1: f32;
+    let d2: f32;
+    let d3: f32;
+    // SAFETY: Same register/alignment invariants as `dot_4row_f16_rvv`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vl}, zero, e32, m4, ta, ma",
+            "vmv.v.i v12, 0",
+            "vmv.v.i v16, 0",
+            "vmv.v.i v20, 0",
+            "vmv.v.i v24, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw0})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vle32.v v28, ({px})",
+            "vzext.vf2 v8, v4",
+            "vsll.vi v8, v8, 16",
+            "vsrl.vi v4, v8, 23",
+            "vand.vx v4, v4, {c00ff}",
+            "vmseq.vx v0, v4, {c00ff}",
+            "vcpop.m {tmp}, v0",
+            "beqz {tmp}, 10f",
+            "vsrl.vi v4, v8, 31",
+            "vsll.vi v4, v4, 31",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "10:",
+            "vfmacc.vv v12, v28, v8",
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw1})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsll.vi v8, v8, 16",
+            "vsrl.vi v4, v8, 23",
+            "vand.vx v4, v4, {c00ff}",
+            "vmseq.vx v0, v4, {c00ff}",
+            "vcpop.m {tmp}, v0",
+            "beqz {tmp}, 20f",
+            "vsrl.vi v4, v8, 31",
+            "vsll.vi v4, v4, 31",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "20:",
+            "vfmacc.vv v16, v28, v8",
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw2})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsll.vi v8, v8, 16",
+            "vsrl.vi v4, v8, 23",
+            "vand.vx v4, v4, {c00ff}",
+            "vmseq.vx v0, v4, {c00ff}",
+            "vcpop.m {tmp}, v0",
+            "beqz {tmp}, 30f",
+            "vsrl.vi v4, v8, 31",
+            "vsll.vi v4, v4, 31",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "30:",
+            "vfmacc.vv v20, v28, v8",
+            "vsetvli zero, {vl}, e16, m2, ta, ma",
+            "vle16.v v4, ({pw3})",
+            "vsetvli zero, {vl}, e32, m4, tu, mu",
+            "vzext.vf2 v8, v4",
+            "vsll.vi v8, v8, 16",
+            "vsrl.vi v4, v8, 23",
+            "vand.vx v4, v4, {c00ff}",
+            "vmseq.vx v0, v4, {c00ff}",
+            "vcpop.m {tmp}, v0",
+            "beqz {tmp}, 40f",
+            "vsrl.vi v4, v8, 31",
+            "vsll.vi v4, v4, 31",
+            "vor.vx v8, v4, {c3d80}, v0.t",
+            "40:",
+            "vfmacc.vv v24, v28, v8",
+            "slli {step}, {vl}, 1",
+            "add {pw0}, {pw0}, {step}",
+            "add {pw1}, {pw1}, {step}",
+            "add {pw2}, {pw2}, {step}",
+            "add {pw3}, {pw3}, {step}",
+            "slli {step}, {step}, 1",
+            "add {px}, {px}, {step}",
             "sub {rem}, {rem}, {vl}",
             "bnez {rem}, 2b",
             "vsetivli zero, 1, e32, m1, ta, ma",
@@ -2712,6 +3112,9 @@ fn dot_4row_f32_chunk_rvv(
             rem = inout(reg) rem => _,
             vl = out(reg) _,
             step = out(reg) _,
+            tmp = out(reg) _,
+            c00ff = in(reg) c00ff,
+            c3d80 = in(reg) c3d80,
             d0 = out(freg) d0,
             d1 = out(freg) d1,
             d2 = out(freg) d2,
@@ -2741,13 +3144,14 @@ fn dot_4row_f32_chunk_rvv(
             out("v25") _,
             out("v26") _,
             out("v27") _,
+            out("v28") _,
+            out("v29") _,
+            out("v30") _,
+            out("v31") _,
             options(nostack),
         );
     }
-    acc[0] += d0;
-    acc[1] += d1;
-    acc[2] += d2;
-    acc[3] += d3;
+    [d0, d1, d2, d3]
 }
 
 #[expect(
@@ -2772,10 +3176,6 @@ fn eval_dense_half_chunk(
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         let rows4 = (n_rows / 4) * 4;
-        let mut w0 = [0.0_f32; 256];
-        let mut w1 = [0.0_f32; 256];
-        let mut w2 = [0.0_f32; 256];
-        let mut w3 = [0.0_f32; 256];
         while r_local < rows4 {
             let r0 = row_off + r_local;
             let row0 =
@@ -2790,35 +3190,11 @@ fn eval_dense_half_chunk(
             let row3 = &Aligned128::slice_as_u16(
                 &data[(r0 + 3) * blocks_per_row..(r0 + 4) * blocks_per_row],
             )[..cols];
-            let mut acc = [0.0_f32; 4];
-            let mut c = 0_usize;
-            while c < cols {
-                let n = (cols - c).min(256);
-                if is_bf16 {
-                    for i in 0..n {
-                        w0[i] = BitNetRecipe::convert_bf16(row0[c + i]);
-                        w1[i] = BitNetRecipe::convert_bf16(row1[c + i]);
-                        w2[i] = BitNetRecipe::convert_bf16(row2[c + i]);
-                        w3[i] = BitNetRecipe::convert_bf16(row3[c + i]);
-                    }
-                } else {
-                    for i in 0..n {
-                        w0[i] = lut[usize::from(row0[c + i])];
-                        w1[i] = lut[usize::from(row1[c + i])];
-                        w2[i] = lut[usize::from(row2[c + i])];
-                        w3[i] = lut[usize::from(row3[c + i])];
-                    }
-                }
-                dot_4row_f32_chunk_rvv(
-                    &w0[..n],
-                    &w1[..n],
-                    &w2[..n],
-                    &w3[..n],
-                    &hidden[c..c + n],
-                    &mut acc,
-                );
-                c += n;
-            }
+            let acc = if is_bf16 {
+                dot_4row_bf16_rvv(row0, row1, row2, row3, hidden)
+            } else {
+                dot_4row_f16_rvv(row0, row1, row2, row3, hidden)
+            };
             chunk[r_local..r_local + 4].copy_from_slice(&acc);
             r_local += 4;
         }
