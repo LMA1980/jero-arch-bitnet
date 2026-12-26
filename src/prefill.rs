@@ -142,6 +142,10 @@ impl BatchedSubLnActivations {
     /// # Errors
     ///
     /// Returns [`K3Error::TensorBoundsError`] if `m == 0`, `cols == 0`, or slice lengths mismatch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "batched SubLN absmax quantization across NEON, spin-team, Rayon, and scalar paths"
+    )]
     pub fn quantize_subln_into(
         &mut self,
         input: &[f32],
@@ -185,6 +189,108 @@ impl BatchedSubLnActivations {
             self.tile_acc_scratch.resize(acc_needed, 0.0);
         }
 
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        {
+            if m >= 16 && expected >= 131_072 {
+                let i8_addr = self.act_i8.as_mut_ptr() as usize;
+                let sc_addr = self.act_scales.as_mut_ptr() as usize;
+                let has_err = core::sync::atomic::AtomicBool::new(false);
+                let first_err: std::sync::Mutex<Option<K3Error>> = std::sync::Mutex::new(None);
+                let dispatched = jero_kernels_rvv::try_parallel_for_m5(m, |row| {
+                    if has_err.load(core::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let row_off = row * cols;
+                    // SAFETY: Each `row` owns disjoint `[row_off..row_off + cols]` and `[row]`.
+                    let (dst_i8, scale_slot) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (i8_addr as *mut i8).add(row_off),
+                                cols,
+                            ),
+                            &mut *(sc_addr as *mut f32).add(row),
+                        )
+                    };
+                    match BitNetRecipe::subln(
+                        dst_i8,
+                        &input[row_off..row_off + cols],
+                        norm_weight,
+                        eps,
+                    ) {
+                        Ok(sc) => *scale_slot = sc,
+                        Err(err) => {
+                            has_err.store(true, core::sync::atomic::Ordering::Release);
+                            let mut guard = first_err
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                        }
+                    }
+                });
+                if dispatched {
+                    if has_err.load(core::sync::atomic::Ordering::Acquire)
+                        && let Some(err) = first_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                    {
+                        return Err(err);
+                    }
+                } else {
+                    for row in 0..m {
+                        let row_off = row * cols;
+                        self.act_scales[row] = BitNetRecipe::subln(
+                            &mut self.act_i8[row_off..row_off + cols],
+                            &input[row_off..row_off + cols],
+                            norm_weight,
+                            eps,
+                        )?;
+                    }
+                }
+            } else {
+                for row in 0..m {
+                    let row_off = row * cols;
+                    self.act_scales[row] = BitNetRecipe::subln(
+                        &mut self.act_i8[row_off..row_off + cols],
+                        &input[row_off..row_off + cols],
+                        norm_weight,
+                        eps,
+                    )?;
+                }
+            }
+        }
+        #[cfg(all(
+            not(miri),
+            not(all(feature = "with-kernels", target_os = "macos", target_arch = "aarch64"))
+        ))]
+        if m >= 16 && rayon::current_num_threads() > 1 {
+            self.act_i8[..expected]
+                .par_chunks_exact_mut(cols)
+                .zip(self.act_scales[..m].par_iter_mut())
+                .zip(input.par_chunks_exact(cols))
+                .try_for_each(|((dst_i8, scale_slot), src_row)| {
+                    *scale_slot = BitNetRecipe::subln(dst_i8, src_row, norm_weight, eps)?;
+                    Ok::<(), K3Error>(())
+                })?;
+        } else {
+            for row in 0..m {
+                let row_off = row * cols;
+                self.act_scales[row] = BitNetRecipe::subln(
+                    &mut self.act_i8[row_off..row_off + cols],
+                    &input[row_off..row_off + cols],
+                    norm_weight,
+                    eps,
+                )?;
+            }
+        }
+        #[cfg(miri)]
         for row in 0..m {
             let row_off = row * cols;
             self.act_scales[row] = BitNetRecipe::subln(
@@ -574,9 +680,16 @@ pub(crate) fn bitlinear_gemm_repacked(
             ptr: out.as_mut_ptr(),
             len: out.len(),
         };
-        (0..active_n_tiles).into_par_iter().for_each_init(
-            || vec![0.0_f32; acc_len],
-            |acc, nt| {
+        let num_tasks = rayon::current_num_threads().max(1).min(active_n_tiles);
+        let tiles_per_task = active_n_tiles.div_ceil(num_tasks);
+        let run_task = |task_idx: usize| {
+            let nt_start = task_idx * tiles_per_task;
+            let nt_end = (nt_start + tiles_per_task).min(active_n_tiles);
+            if nt_start >= nt_end {
+                return;
+            }
+            let mut acc = vec![0.0_f32; acc_len];
+            for nt in nt_start..nt_end {
                 let r_base = nt * TILE_N;
                 let tile_rows = (out_rows - r_base).min(TILE_N);
                 acc.fill(0.0);
@@ -590,14 +703,26 @@ pub(crate) fn bitlinear_gemm_repacked(
                     let a_blk = &all_a_i8[blk * blk_a_span..(blk + 1) * blk_a_span];
                     let b_blk = weights.tile_block_i8(nt, blk);
                     let w_scales = weights.tile_block_scales(nt, blk);
-                    execute_block_tile_step(acc, a_blk, b_blk, shape, act_scales_active, w_scales);
+                    execute_block_tile_step(
+                        &mut acc,
+                        a_blk,
+                        b_blk,
+                        shape,
+                        act_scales_active,
+                        w_scales,
+                    );
                 }
                 // SAFETY: Every `nt` covers a disjoint `[nt*8 .. nt*8 + tile_rows)` column slice.
                 unsafe {
-                    out_ptr.scatter_tile(acc, m, m_tiles, out_rows, r_base, tile_rows);
+                    out_ptr.scatter_tile(&acc, m, m_tiles, out_rows, r_base, tile_rows);
                 }
-            },
-        );
+            }
+        };
+        #[cfg(feature = "with-kernels")]
+        if jero_kernels_rvv::try_parallel_for_m5(num_tasks, run_task) {
+            return Ok(newly_packed);
+        }
+        (0..num_tasks).into_par_iter().for_each(run_task);
         return Ok(newly_packed);
     }
 
@@ -624,6 +749,171 @@ pub(crate) fn bitlinear_gemm_repacked(
     }
 
     Ok(newly_packed)
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+fn materialize_subln_act_f32(
+    act: &BatchedSubLnActivations,
+    m: usize,
+    cols: usize,
+    dst: &mut Vec<f32>,
+) {
+    use core::arch::aarch64::{
+        vcvtq_f32_s32, vget_high_s8, vget_high_s16, vget_low_s8, vget_low_s16, vld1q_s8, vmovl_s8,
+        vmovl_s16, vmulq_n_f32, vst1q_f32,
+    };
+    dst.resize(m * cols, 0.0_f32);
+    let run_row = |row: usize, out_row: &mut [f32]| {
+        let scale = act.row_scale(row);
+        let src = act.row_i8(row);
+        let mut i = 0_usize;
+        // SAFETY: NEON is mandatory on aarch64; all loads/stores remain strictly `< cols`.
+        unsafe {
+            let sp = src.as_ptr();
+            let dp = out_row.as_mut_ptr();
+            while i + 16 <= cols {
+                let q = vld1q_s8(sp.add(i));
+                let lo16 = vmovl_s8(vget_low_s8(q));
+                let hi16 = vmovl_s8(vget_high_s8(q));
+                vst1q_f32(
+                    dp.add(i),
+                    vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), scale),
+                );
+                vst1q_f32(
+                    dp.add(i + 4),
+                    vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), scale),
+                );
+                vst1q_f32(
+                    dp.add(i + 8),
+                    vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), scale),
+                );
+                vst1q_f32(
+                    dp.add(i + 12),
+                    vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), scale),
+                );
+                i += 16;
+            }
+        }
+        for (d, &q) in out_row[i..].iter_mut().zip(&src[i..]) {
+            *d = f32::from(q) * scale;
+        }
+    };
+    if m >= 16 && m.saturating_mul(cols) >= 131_072 {
+        let da = dst.as_mut_ptr() as usize;
+        if jero_kernels_rvv::try_parallel_for_m5(m, |row| {
+            let base = row * cols;
+            // SAFETY: Disjoint `[base..base + cols]` per row.
+            let out_row =
+                unsafe { core::slice::from_raw_parts_mut((da as *mut f32).add(base), cols) };
+            run_row(row, out_row);
+        }) {
+            return;
+        }
+    }
+    for row in 0..m {
+        run_row(row, &mut dst[row * cols..(row + 1) * cols]);
+    }
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+fn try_dispatch_single_view_mps(
+    view: &TensorView<'_>,
+    out: &mut [f32],
+    act: &BatchedSubLnActivations,
+) -> bool {
+    let m = act.m();
+    let cols = act.cols();
+    if m < 16 || out.is_empty() || out.len() % m != 0 {
+        return false;
+    }
+    let out_rows = out.len() / m;
+    if out_rows < 128 || cols < 256 || m.saturating_mul(out_rows).saturating_mul(cols) < 16_000_000
+    {
+        return false;
+    }
+    thread_local! {
+        static TL_ACT_VIEW_F32: core::cell::RefCell<Vec<f32>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
+    TL_ACT_VIEW_F32
+        .try_with(|cell| {
+            let Ok(mut a_f32) = cell.try_borrow_mut() else {
+                return false;
+            };
+            materialize_subln_act_f32(act, m, cols, &mut a_f32);
+            let mut specs = [(view, out)];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, cols, &a_f32[..m * cols], &mut specs)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(
+    feature = "with-kernels",
+    target_os = "macos",
+    target_arch = "aarch64",
+    not(miri)
+))]
+fn try_dispatch_fused_views_mps(
+    weights: &dyn ModelWeights,
+    names: &[&str],
+    outs: &mut [&mut [f32]],
+    act: &BatchedSubLnActivations,
+    stats: &mut PrefillSubLnStats,
+) -> Result<bool, K3Error> {
+    let m = act.m();
+    let cols = act.cols();
+    if m < 16
+        || cols < 1024
+        || names.len() != outs.len()
+        || names.len() < 2
+        || names.len() > 4
+        || outs.iter().any(|o| o.is_empty() || o.len() % m != 0)
+    {
+        return Ok(false);
+    }
+    let total_out_rows: usize = outs.iter().map(|o| o.len() / m).sum();
+    if total_out_rows < 512 || m.saturating_mul(total_out_rows).saturating_mul(cols) < 64_000_000 {
+        return Ok(false);
+    }
+    let mut views = Vec::with_capacity(names.len());
+    for &name in names {
+        if !weights.contains_tensor(name) {
+            return Ok(false);
+        }
+        views.push(weights.tensor(name)?);
+    }
+    thread_local! {
+        static TL_GROUP_ACT_F32: core::cell::RefCell<Vec<f32>> =
+            const { core::cell::RefCell::new(Vec::new()) };
+    }
+    let ran = TL_GROUP_ACT_F32
+        .try_with(|cell| {
+            let Ok(mut a_f32) = cell.try_borrow_mut() else {
+                return false;
+            };
+            materialize_subln_act_f32(act, m, cols, &mut a_f32);
+            let mut specs: Vec<(&TensorView<'_>, &mut [f32])> = views
+                .iter()
+                .zip(outs.iter_mut())
+                .map(|(v, o)| (v, &mut **o))
+                .collect();
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, cols, &a_f32[..m * cols], &mut specs)
+        })
+        .unwrap_or(false);
+    if ran {
+        stats.projection_calls += names.len();
+    }
+    Ok(ran)
 }
 
 struct StreamingBlockLayout {
@@ -695,6 +985,74 @@ fn validate_streaming_block_layout(
     })
 }
 
+#[cfg(all(feature = "with-kernels", target_arch = "aarch64", not(miri)))]
+#[inline]
+unsafe fn unpack_tq2_0_block_into_tile_neon(
+    block: &[u8],
+    tile_row: usize,
+    b_i8: &mut [i8],
+) -> Result<f32, K3Error> {
+    use core::arch::aarch64::{
+        vandq_u8, vdupq_n_s8, vdupq_n_u8, vld1q_u8, vreinterpretq_s8_u8, vshrq_n_u8, vst1q_s8,
+        vsubq_s8,
+    };
+    if block.len() != 66 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "TQ2_0".to_owned(),
+            offset: 0,
+            byte_len: block.len(),
+            buffer_len: 66,
+            reason: "invalid TQ2_0 block byte length".to_owned(),
+        });
+    }
+    let scale = BitNetRecipe::convert_f16(u16::from_le_bytes([block[64], block[65]]));
+    // SAFETY: `block.len() == 66`, `b_i8` covers 16 `TILE_BYTES` chunks (`16 * 128` bytes),
+    // and `tile_row < TILE_N` (`8`). Matches `unpack_tq2_0_block_i8` lane-for-lane:
+    // for j in [0, 32], l in 0..4, half in 0..2: chunk = (j / 32) * 8 + l * 2 + half.
+    unsafe {
+        let mask3 = vdupq_n_u8(0x03);
+        let one = vdupq_n_s8(1);
+        let dst_base = b_i8.as_mut_ptr().add(tile_row * TILE_K);
+        for (jg, &j_off) in [0_usize, 32].iter().enumerate() {
+            let v_lo = vld1q_u8(block.as_ptr().add(j_off));
+            let v_hi = vld1q_u8(block.as_ptr().add(j_off + 16));
+            let ch_base = jg * 8;
+            let q0_lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v_lo, mask3)), one);
+            let q0_hi = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v_hi, mask3)), one);
+            vst1q_s8(dst_base.add(ch_base * TILE_BYTES), q0_lo);
+            vst1q_s8(dst_base.add((ch_base + 1) * TILE_BYTES), q0_hi);
+
+            let q1_lo = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(v_lo), mask3)),
+                one,
+            );
+            let q1_hi = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(v_hi), mask3)),
+                one,
+            );
+            vst1q_s8(dst_base.add((ch_base + 2) * TILE_BYTES), q1_lo);
+            vst1q_s8(dst_base.add((ch_base + 3) * TILE_BYTES), q1_hi);
+
+            let q2_lo = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(v_lo), mask3)),
+                one,
+            );
+            let q2_hi = vsubq_s8(
+                vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(v_hi), mask3)),
+                one,
+            );
+            vst1q_s8(dst_base.add((ch_base + 4) * TILE_BYTES), q2_lo);
+            vst1q_s8(dst_base.add((ch_base + 5) * TILE_BYTES), q2_hi);
+
+            let q3_lo = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(v_lo)), one);
+            let q3_hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(v_hi)), one);
+            vst1q_s8(dst_base.add((ch_base + 6) * TILE_BYTES), q3_lo);
+            vst1q_s8(dst_base.add((ch_base + 7) * TILE_BYTES), q3_hi);
+        }
+    }
+    Ok(scale)
+}
+
 fn unpack_streaming_tile_col(
     raw: &[u8],
     layout: &StreamingBlockLayout,
@@ -704,6 +1062,28 @@ fn unpack_streaming_tile_col(
     b_i8: &mut [i8],
     w_buf: &mut [i8; 256],
 ) -> Result<[f32; TILE_N], K3Error> {
+    #[cfg(all(feature = "with-kernels", target_arch = "aarch64", not(miri)))]
+    if layout.quant == QuantType::TQ2_0
+        && layout.block_elems == 256
+        && layout.block_k_chunks == 16
+        && layout.block_bytes == 66
+    {
+        let mut w_scales = [0.0_f32; TILE_N];
+        for (j, w_scale_slot) in w_scales.iter_mut().enumerate().take(tile_rows) {
+            let row = r_base + j;
+            let boff = (row * layout.blocks_per_row + blk) * 66;
+            // SAFETY: `b_i8.len() == 16 * TILE_BYTES`, `j < tile_rows <= TILE_N`.
+            *w_scale_slot =
+                unsafe { unpack_tq2_0_block_into_tile_neon(&raw[boff..boff + 66], j, b_i8)? };
+        }
+        if tile_rows < TILE_N {
+            for ch in 0..16 {
+                let ch_off = ch * TILE_BYTES;
+                b_i8[ch_off + tile_rows * TILE_K..ch_off + TILE_BYTES].fill(0);
+            }
+        }
+        return Ok(w_scales);
+    }
     b_i8.fill(0);
     let mut w_scales = [0.0_f32; TILE_N];
     for (j, w_scale_slot) in w_scales.iter_mut().enumerate().take(tile_rows) {
@@ -726,6 +1106,10 @@ fn unpack_streaming_tile_col(
 
 /// Streams a quantized block matrix (`TQ1_0`, `TQ2_0`, `I2_S`, `Q8_0`) in `8`-row x `1`-block
 /// stack-resident tiles across all `M` tokens without expanding the full weight matrix in memory.
+#[expect(
+    clippy::too_many_lines,
+    reason = "tiled streaming TQ2_0/I2_S repack GEMM"
+)]
 fn streaming_block_repack_gemm(
     out: &mut [f32],
     view: &TensorView<'_>,
@@ -767,15 +1151,18 @@ fn streaming_block_repack_gemm(
             ptr: out.as_mut_ptr(),
             len: out.len(),
         };
-        (0..active_n_tiles).into_par_iter().try_for_each_init(
-            || {
-                (
-                    vec![0.0_f32; acc_len],
-                    [Aligned128::zeroed(); MAX_BLOCK_K_CHUNKS],
-                    [0_i8; 256],
-                )
-            },
-            |(acc, b_tile_buf, w_buf), nt| -> Result<(), K3Error> {
+        let num_tasks = rayon::current_num_threads().max(1).min(active_n_tiles);
+        let tiles_per_task = active_n_tiles.div_ceil(num_tasks);
+        let run_task = |task_idx: usize| -> Result<(), K3Error> {
+            let nt_start = task_idx * tiles_per_task;
+            let nt_end = (nt_start + tiles_per_task).min(active_n_tiles);
+            if nt_start >= nt_end {
+                return Ok(());
+            }
+            let mut acc = vec![0.0_f32; acc_len];
+            let mut b_tile_buf = [Aligned128::zeroed(); MAX_BLOCK_K_CHUNKS];
+            let mut w_buf = [0_i8; 256];
+            for nt in nt_start..nt_end {
                 let r_base = nt * TILE_N;
                 let tile_rows = (out_rows - r_base).min(TILE_N);
                 acc.fill(0.0);
@@ -789,18 +1176,57 @@ fn streaming_block_repack_gemm(
                     let b_i8 =
                         Aligned128::slice_as_i8_mut(&mut b_tile_buf[..layout.block_k_chunks]);
                     let w_scales = unpack_streaming_tile_col(
-                        raw, &layout, r_base, blk, tile_rows, b_i8, w_buf,
+                        raw, &layout, r_base, blk, tile_rows, b_i8, &mut w_buf,
                     )?;
                     let a_blk = &all_a_i8[blk * blk_a_span..(blk + 1) * blk_a_span];
-                    execute_block_tile_step(acc, a_blk, b_i8, shape, act_scales_active, &w_scales);
+                    execute_block_tile_step(
+                        &mut acc,
+                        a_blk,
+                        b_i8,
+                        shape,
+                        act_scales_active,
+                        &w_scales,
+                    );
                 }
                 // SAFETY: Every `nt` covers a disjoint `[nt*8 .. nt*8 + tile_rows)` column slice.
                 unsafe {
-                    out_ptr.scatter_tile(acc, m, m_tiles, out_rows, r_base, tile_rows);
+                    out_ptr.scatter_tile(&acc, m, m_tiles, out_rows, r_base, tile_rows);
                 }
-                Ok(())
-            },
-        )?;
+            }
+            Ok(())
+        };
+        #[cfg(feature = "with-kernels")]
+        {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            let has_err = AtomicBool::new(false);
+            let first_err: std::sync::Mutex<Option<K3Error>> = std::sync::Mutex::new(None);
+            let dispatched = jero_kernels_rvv::try_parallel_for_m5(num_tasks, |task_idx| {
+                if has_err.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Err(err) = run_task(task_idx) {
+                    has_err.store(true, Ordering::Release);
+                    let mut guard = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                }
+            });
+            if dispatched {
+                if has_err.load(Ordering::Acquire)
+                    && let Some(err) = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take()
+                {
+                    return Err(err);
+                }
+                return Ok(newly_packed);
+            }
+        }
+        (0..num_tasks).into_par_iter().try_for_each(run_task)?;
         return Ok(newly_packed);
     }
 
@@ -882,25 +1308,41 @@ fn dispatch_proj_batch(
     if weights.contains_tensor(name) {
         stats.projection_calls += 1;
         let view = weights.tensor(name)?;
-        let cached: Option<Arc<RepackedTernaryMatrix>> = match cache {
-            Some(c) => c.cached_projection_batched(&view, name, out_rows, cols)?,
-            None => None,
-        };
-        if let Some(matrix) = cached {
-            let newly_packed = bitlinear_gemm_repacked(out_buf, &matrix, act)?;
-            stats.tile_pack_calls += newly_packed;
-        } else if is_block_repack_quant(view.quant()) {
-            let newly_packed = streaming_block_repack_gemm(out_buf, &view, out_rows, act)?;
-            stats.tile_pack_calls += newly_packed;
-        } else {
-            for row_m in 0..m {
-                let dst = &mut out_buf[row_m * out_rows..(row_m + 1) * out_rows];
-                BitNetRecipe::dispatch_bitlinear(
-                    dst,
-                    &view,
-                    act.row_i8(row_m),
-                    act.row_scale(row_m),
-                )?;
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let mps_ok = try_dispatch_single_view_mps(&view, out_buf, act);
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let mps_ok = false;
+        if !mps_ok {
+            let cached: Option<Arc<RepackedTernaryMatrix>> = match cache {
+                Some(c) => c.cached_projection_batched(&view, name, out_rows, cols)?,
+                None => None,
+            };
+            if let Some(matrix) = cached {
+                let newly_packed = bitlinear_gemm_repacked(out_buf, &matrix, act)?;
+                stats.tile_pack_calls += newly_packed;
+            } else if is_block_repack_quant(view.quant()) {
+                let newly_packed = streaming_block_repack_gemm(out_buf, &view, out_rows, act)?;
+                stats.tile_pack_calls += newly_packed;
+            } else {
+                for row_m in 0..m {
+                    let dst = &mut out_buf[row_m * out_rows..(row_m + 1) * out_rows];
+                    BitNetRecipe::dispatch_bitlinear(
+                        dst,
+                        &view,
+                        act.row_i8(row_m),
+                        act.row_scale(row_m),
+                    )?;
+                }
             }
         }
         if let Some(hidden) = add_residual_to {
@@ -1496,6 +1938,26 @@ impl BitNetRecipe {
             prompt_tokens: m,
             ..PrefillSubLnStats::default()
         };
+        #[cfg(feature = "with-kernels")]
+        let (rope_half, rope_cos_table, rope_sin_table) = {
+            let half = head_d_even / 2;
+            let mut cos_tab = vec![0.0_f32; m * half];
+            let mut sin_tab = vec![0.0_f32; m * half];
+            if half > 0 {
+                for row_m in 0..m {
+                    let off = row_m * half;
+                    jero_kernels_rvv::compute_rope_cos_sin(
+                        start_pos + row_m,
+                        self.rope_theta,
+                        1.0_f32,
+                        None,
+                        &mut cos_tab[off..off + half],
+                        &mut sin_tab[off..off + half],
+                    )?;
+                }
+            }
+            (half, cos_tab, sin_tab)
+        };
 
         for layer in 0..self.num_layers {
             // 1. Pre-Attention Norm & Deduplicated SubLN (3x -> 1x) + Batched Q, K, V GEMM
@@ -1506,63 +1968,112 @@ impl BitNetRecipe {
             act_hidden.quantize_subln_into(&hidden, &norm_w_hidden, m, hidden_dim, eps)?;
             stats.pre_qkv_subln_calls += 1;
 
-            name_buf.clear();
-            let _ = write!(&mut name_buf, "blk.{layer}.attn_q.weight");
-            dispatch_proj_batch(
-                cache.as_deref_mut(),
-                weights,
-                &name_buf,
-                &mut act_hidden,
-                &mut stats,
-                ProjBatchTarget::Overwrite {
-                    out: &mut q_batch,
-                    dummy: DummyFallbackKind::UniformQkvGate,
-                },
-            )?;
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            let qkv_fused_ok = {
+                let qn = format!("blk.{layer}.attn_q.weight");
+                let kn = format!("blk.{layer}.attn_k.weight");
+                let vn = format!("blk.{layer}.attn_v.weight");
+                try_dispatch_fused_views_mps(
+                    weights,
+                    &[&qn, &kn, &vn],
+                    &mut [&mut q_batch, &mut k_batch, &mut v_batch],
+                    &act_hidden,
+                    &mut stats,
+                )?
+            };
+            #[cfg(not(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            )))]
+            let qkv_fused_ok = false;
 
-            name_buf.clear();
-            let _ = write!(&mut name_buf, "blk.{layer}.attn_k.weight");
-            dispatch_proj_batch(
-                cache.as_deref_mut(),
-                weights,
-                &name_buf,
-                &mut act_hidden,
-                &mut stats,
-                ProjBatchTarget::Overwrite {
-                    out: &mut k_batch,
-                    dummy: DummyFallbackKind::UniformQkvGate,
-                },
-            )?;
+            if !qkv_fused_ok {
+                name_buf.clear();
+                let _ = write!(&mut name_buf, "blk.{layer}.attn_q.weight");
+                dispatch_proj_batch(
+                    cache.as_deref_mut(),
+                    weights,
+                    &name_buf,
+                    &mut act_hidden,
+                    &mut stats,
+                    ProjBatchTarget::Overwrite {
+                        out: &mut q_batch,
+                        dummy: DummyFallbackKind::UniformQkvGate,
+                    },
+                )?;
 
-            name_buf.clear();
-            let _ = write!(&mut name_buf, "blk.{layer}.attn_v.weight");
-            dispatch_proj_batch(
-                cache.as_deref_mut(),
-                weights,
-                &name_buf,
-                &mut act_hidden,
-                &mut stats,
-                ProjBatchTarget::Overwrite {
-                    out: &mut v_batch,
-                    dummy: DummyFallbackKind::UniformQkvGate,
-                },
-            )?;
+                name_buf.clear();
+                let _ = write!(&mut name_buf, "blk.{layer}.attn_k.weight");
+                dispatch_proj_batch(
+                    cache.as_deref_mut(),
+                    weights,
+                    &name_buf,
+                    &mut act_hidden,
+                    &mut stats,
+                    ProjBatchTarget::Overwrite {
+                        out: &mut k_batch,
+                        dummy: DummyFallbackKind::UniformQkvGate,
+                    },
+                )?;
+
+                name_buf.clear();
+                let _ = write!(&mut name_buf, "blk.{layer}.attn_v.weight");
+                dispatch_proj_batch(
+                    cache.as_deref_mut(),
+                    weights,
+                    &name_buf,
+                    &mut act_hidden,
+                    &mut stats,
+                    ProjBatchTarget::Overwrite {
+                        out: &mut v_batch,
+                        dummy: DummyFallbackKind::UniformQkvGate,
+                    },
+                )?;
+            }
 
             // 2. Batched NeoX RoPE over [start_pos..start_pos + m]
             for row_m in 0..m {
-                let pos = start_pos + row_m;
-                self.apply_rope_heads(
-                    &mut q_batch[row_m * total_q..(row_m + 1) * total_q],
-                    head_d_even,
-                    pos,
-                    total_seq_len,
-                )?;
-                self.apply_rope_heads(
-                    &mut k_batch[row_m * total_kv..(row_m + 1) * total_kv],
-                    head_d_even,
-                    pos,
-                    total_seq_len,
-                )?;
+                #[cfg(feature = "with-kernels")]
+                {
+                    let off = row_m * rope_half;
+                    let cos = &rope_cos_table[off..off + rope_half];
+                    let sin = &rope_sin_table[off..off + rope_half];
+                    BitNetRecipe::apply_rope_heads_with_cos_sin(
+                        &mut q_batch[row_m * total_q..(row_m + 1) * total_q],
+                        head_d_even,
+                        cos,
+                        sin,
+                    )?;
+                    BitNetRecipe::apply_rope_heads_with_cos_sin(
+                        &mut k_batch[row_m * total_kv..(row_m + 1) * total_kv],
+                        head_d_even,
+                        cos,
+                        sin,
+                    )?;
+                }
+                #[cfg(not(feature = "with-kernels"))]
+                {
+                    let pos = start_pos + row_m;
+                    self.apply_rope_heads(
+                        &mut q_batch[row_m * total_q..(row_m + 1) * total_q],
+                        head_d_even,
+                        pos,
+                        total_seq_len,
+                    )?;
+                    self.apply_rope_heads(
+                        &mut k_batch[row_m * total_kv..(row_m + 1) * total_kv],
+                        head_d_even,
+                        pos,
+                        total_seq_len,
+                    )?;
+                }
             }
 
             // 3. Chunked KV Cache Write & Causal Multi-Token GQA Prefill
@@ -1613,7 +2124,7 @@ impl BitNetRecipe {
                 },
             )?;
 
-            // 5. Pre-FFN Norm & Deduplicated SubLN (2x -> 1x) + Batched Gate & Up GEMM
+            // 5-7. Pre-FFN Norm & Deduplicated SubLN + Fused BitNet MLP (gate/up/act/subln/down)
             name_buf.clear();
             let _ = write!(&mut name_buf, "blk.{layer}.ffn_norm.weight");
             Self::load_norm_opt(cache.as_deref_mut(), weights, &name_buf, &mut norm_w_hidden)?;
@@ -1621,33 +2132,132 @@ impl BitNetRecipe {
             act_hidden.quantize_subln_into(&hidden, &norm_w_hidden, m, hidden_dim, eps)?;
             stats.pre_ffn_subln_calls += 1;
 
-            name_buf.clear();
-            let _ = write!(&mut name_buf, "blk.{layer}.ffn_gate.weight");
-            dispatch_proj_batch(
-                cache.as_deref_mut(),
-                weights,
-                &name_buf,
-                &mut act_hidden,
-                &mut stats,
-                ProjBatchTarget::Overwrite {
-                    out: &mut gate,
-                    dummy: DummyFallbackKind::UniformQkvGate,
-                },
-            )?;
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            let full_mlp_mps_ok = {
+                let gn = format!("blk.{layer}.ffn_gate.weight");
+                let un = format!("blk.{layer}.ffn_up.weight");
+                let sn = format!("blk.{layer}.ffn_sub_norm.weight");
+                let dn = format!("blk.{layer}.ffn_down.weight");
+                if m >= 16
+                    && hidden_dim >= 1024
+                    && ffn_dim >= 1024
+                    && m.saturating_mul(hidden_dim).saturating_mul(ffn_dim) >= 64_000_000
+                    && weights.contains_tensor(&gn)
+                    && weights.contains_tensor(&un)
+                    && weights.contains_tensor(&dn)
+                {
+                    let g_view = weights.tensor(&gn)?;
+                    let u_view = weights.tensor(&un)?;
+                    let d_view = weights.tensor(&dn)?;
+                    Self::load_norm_opt(cache.as_deref_mut(), weights, &sn, &mut norm_w_ffn)?;
+                    thread_local! {
+                        static TL_BITNET_MLP_ACT_F32: core::cell::RefCell<Vec<f32>> =
+                            const { core::cell::RefCell::new(Vec::new()) };
+                    }
+                    let ran = TL_BITNET_MLP_ACT_F32
+                        .try_with(|cell| {
+                            let Ok(mut a_f32) = cell.try_borrow_mut() else {
+                                return false;
+                            };
+                            materialize_subln_act_f32(&act_hidden, m, hidden_dim, &mut a_f32);
+                            jero_kernels_rvv::try_mps_bitnet_mlp_sublayer_nt(
+                                m,
+                                hidden_dim,
+                                ffn_dim,
+                                &a_f32[..m * hidden_dim],
+                                &g_view,
+                                &u_view,
+                                self.use_relu2,
+                                &norm_w_ffn,
+                                eps,
+                                &d_view,
+                                &mut d_proj,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if ran {
+                        stats.projection_calls += 3;
+                        stats.pre_down_subln_calls += 1;
+                        for (h, &dp) in hidden.iter_mut().zip(d_proj.iter()) {
+                            *h += dp;
+                        }
+                    }
+                    ran
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            )))]
+            let full_mlp_mps_ok = false;
 
-            name_buf.clear();
-            let _ = write!(&mut name_buf, "blk.{layer}.ffn_up.weight");
-            dispatch_proj_batch(
-                cache.as_deref_mut(),
-                weights,
-                &name_buf,
-                &mut act_hidden,
-                &mut stats,
-                ProjBatchTarget::Overwrite {
-                    out: &mut up,
-                    dummy: DummyFallbackKind::FfnUp,
-                },
-            )?;
+            if full_mlp_mps_ok {
+                continue;
+            }
+
+            #[cfg(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            ))]
+            let gu_fused_ok = {
+                let gn = format!("blk.{layer}.ffn_gate.weight");
+                let un = format!("blk.{layer}.ffn_up.weight");
+                try_dispatch_fused_views_mps(
+                    weights,
+                    &[&gn, &un],
+                    &mut [&mut gate, &mut up],
+                    &act_hidden,
+                    &mut stats,
+                )?
+            };
+            #[cfg(not(all(
+                feature = "with-kernels",
+                target_os = "macos",
+                target_arch = "aarch64",
+                not(miri)
+            )))]
+            let gu_fused_ok = false;
+
+            if !gu_fused_ok {
+                name_buf.clear();
+                let _ = write!(&mut name_buf, "blk.{layer}.ffn_gate.weight");
+                dispatch_proj_batch(
+                    cache.as_deref_mut(),
+                    weights,
+                    &name_buf,
+                    &mut act_hidden,
+                    &mut stats,
+                    ProjBatchTarget::Overwrite {
+                        out: &mut gate,
+                        dummy: DummyFallbackKind::UniformQkvGate,
+                    },
+                )?;
+
+                name_buf.clear();
+                let _ = write!(&mut name_buf, "blk.{layer}.ffn_up.weight");
+                dispatch_proj_batch(
+                    cache.as_deref_mut(),
+                    weights,
+                    &name_buf,
+                    &mut act_hidden,
+                    &mut stats,
+                    ProjBatchTarget::Overwrite {
+                        out: &mut up,
+                        dummy: DummyFallbackKind::FfnUp,
+                    },
+                )?;
+            }
 
             // 6. Batched FFN Gated Activation (ReLU^2 vs SwiGLU)
             apply_ffn_activation_batch(self.use_relu2, &mut ffn_inter, &gate, &up)?;
@@ -1887,5 +2497,69 @@ mod tests {
         assert_eq!(stats.total_subln_calls(), 8);
         assert_eq!(stats.lm_head_tokens_projected, 1);
         assert_eq!(ctx.position(), 3);
+    }
+
+    #[cfg(all(feature = "with-kernels", target_arch = "aarch64", not(miri)))]
+    #[test]
+    fn test_tq2_0_neon_tile_unpack_matches_scalar_exact() {
+        let rows = 11_usize; // covers full tile (8) and partial tile (3)
+        let blocks_per_row = 2_usize;
+        let mut raw = vec![0_u8; rows * blocks_per_row * 66];
+        for r in 0..rows {
+            for blk in 0..blocks_per_row {
+                let off = (r * blocks_per_row + blk) * 66;
+                for i in 0..64 {
+                    raw[off + i] = u8::try_from((r * 37 + blk * 19 + i * 13 + 5) % 256).unwrap();
+                }
+                raw[off + 64..off + 66].copy_from_slice(&0x3800_u16.to_le_bytes()); // 0.5
+            }
+        }
+        let layout = StreamingBlockLayout {
+            quant: QuantType::TQ2_0,
+            block_elems: 256,
+            block_bytes: 66,
+            blocks_per_row,
+            block_k_chunks: 16,
+            i2_s_scale: 0.0,
+        };
+        for &(r_base, tile_rows) in &[(0_usize, 8_usize), (8_usize, 3_usize)] {
+            for blk in 0..blocks_per_row {
+                let mut got_buf = [Aligned128::zeroed(); 16];
+                let mut w_buf = [0_i8; 256];
+                let got_scales = unpack_streaming_tile_col(
+                    &raw,
+                    &layout,
+                    r_base,
+                    blk,
+                    tile_rows,
+                    Aligned128::slice_as_i8_mut(&mut got_buf),
+                    &mut w_buf,
+                )
+                .expect("neon unpack");
+
+                let mut ref_buf = [Aligned128::zeroed(); 16];
+                let ref_i8 = Aligned128::slice_as_i8_mut(&mut ref_buf);
+                let mut ref_scales = [0.0_f32; TILE_N];
+                #[allow(clippy::needless_range_loop)]
+                for j in 0..tile_rows {
+                    let row = r_base + j;
+                    let boff = (row * blocks_per_row + blk) * 66;
+                    ref_scales[j] = unpack_source_block(
+                        QuantType::TQ2_0,
+                        &raw[boff..boff + 66],
+                        0.0,
+                        &mut w_buf[..256],
+                    )
+                    .expect("scalar unpack");
+                    for ch in 0..16 {
+                        let dst_off = ch * TILE_BYTES + j * TILE_K;
+                        ref_i8[dst_off..dst_off + TILE_K]
+                            .copy_from_slice(&w_buf[ch * TILE_K..(ch + 1) * TILE_K]);
+                    }
+                }
+                assert_eq!(got_scales, ref_scales);
+                assert_eq!(Aligned128::slice_as_i8(&got_buf), ref_i8);
+            }
+        }
     }
 }

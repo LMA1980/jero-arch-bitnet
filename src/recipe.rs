@@ -13,11 +13,10 @@ use std::fmt::Write as _;
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    BaselineKernel, QuantizedActQ8View, RopeType, VectorKernel, apply_rope_inplace,
-    apply_rope_with_cos_sin, bf16_to_f32_finite, compute_rope_cos_sin, dequantize_tensor_row,
-    f16_to_f32_finite, gqa_causal_attention_with_scratch_f32, ime::dot_i8_vector,
-    relu_squared_gate_f32, subln_quantize_absmax_i8, swiglu_f32, vec_dot_bf16, vec_dot_f16,
-    vec_dot_q8_0,
+    BaselineKernel, QuantizedActQ8View, RopeType, VectorKernel, apply_rope_with_cos_sin,
+    bf16_to_f32_finite, compute_rope_cos_sin, dequantize_tensor_row, f16_to_f32_finite,
+    gqa_causal_attention_with_scratch_f32, ime::dot_i8_vector, relu_squared_gate_f32,
+    subln_quantize_absmax_i8, swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_q8_0,
 };
 #[cfg(not(miri))]
 use rayon::prelude::*;
@@ -1129,12 +1128,55 @@ impl BitNetRecipe {
                     1.0
                 };
 
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                if matches!(quant, QuantType::TQ2_0 | QuantType::I2_S) {
+                    let threads = rayon::current_num_threads().max(1);
+                    let total_bytes = rows.saturating_mul(row_stride);
+                    let run_slice = |dst: &mut [f32], r_base: usize| {
+                        if quant == QuantType::TQ2_0 {
+                            crate::repack_cache::eval_tq2_0_packed_rows(
+                                dst,
+                                &raw[..payload_bytes],
+                                row_stride,
+                                r_base,
+                                blocks_per_row,
+                                act_i8,
+                                act_scale,
+                            );
+                        } else {
+                            crate::repack_cache::eval_i2_s_packed_rows(
+                                dst,
+                                &raw[..payload_bytes],
+                                row_stride,
+                                r_base,
+                                blocks_per_row,
+                                act_i8,
+                                i2s_scale * act_scale,
+                            );
+                        }
+                    };
+                    if total_bytes >= 32_768 && rows >= 128 && threads > 1 {
+                        let active = (total_bytes / 32_768).clamp(1, threads);
+                        let chunk_rows = rows.div_ceil(active).max(16).next_multiple_of(4);
+                        out.par_chunks_mut(chunk_rows).enumerate().for_each(
+                            |(chunk_idx, out_chunk)| {
+                                run_slice(out_chunk, chunk_idx * chunk_rows);
+                            },
+                        );
+                    } else {
+                        run_slice(out, 0);
+                    }
+                    return Ok(());
+                }
+
                 #[cfg(not(miri))]
-                if rows >= 4096 {
-                    out.par_chunks_mut(64)
-                        .enumerate()
-                        .try_for_each(|(chunk_idx, out_chunk)| {
-                            let r_base = chunk_idx * 64;
+                if rows >= 128 && rows.saturating_mul(row_stride) >= 32_768 {
+                    let threads = rayon::current_num_threads().max(1);
+                    let active = (rows.saturating_mul(row_stride) / 32_768).clamp(1, threads);
+                    let chunk_rows = rows.div_ceil(active).max(16);
+                    out.par_chunks_mut(chunk_rows).enumerate().try_for_each(
+                        |(chunk_idx, out_chunk)| {
+                            let r_base = chunk_idx * chunk_rows;
                             for (local_r, slot) in out_chunk.iter_mut().enumerate() {
                                 let row_off = (r_base + local_r) * row_stride;
                                 *slot = Self::eval_bitlinear_block_row(
@@ -1149,7 +1191,8 @@ impl BitNetRecipe {
                                 )?;
                             }
                             Ok::<(), K3Error>(())
-                        })?;
+                        },
+                    )?;
                     return Ok(());
                 }
 
@@ -1391,13 +1434,91 @@ impl BitNetRecipe {
             out_i8.fill(0);
             Ok(1.0 / 127.0)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            Ok(Self::quantize_absmax_i8_neon(out_i8, input))
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             Ok(Self::quantize_absmax_i8_scalar(out_i8, input))
         }
     }
 
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    fn quantize_absmax_i8_neon(out_i8: &mut [i8], input: &[f32]) -> f32 {
+        use core::arch::aarch64::{
+            vabsq_f32, vcleq_f32, vcvtaq_s32_f32, vdupq_n_f32, vld1q_f32, vmaxq_f32, vmaxvq_f32,
+            vminq_f32, vminvq_u32, vmulq_n_f32, vst1q_s32,
+        };
+        let len = input.len();
+        // SAFETY: `input` and `out_i8` share length `len` and NEON is baseline on `aarch64`.
+        unsafe {
+            let fmax = vdupq_n_f32(f32::MAX);
+            let mut vmax = vdupq_n_f32(0.0_f32);
+            let mut all_fin = vcleq_f32(vdupq_n_f32(0.0_f32), fmax);
+            let px = input.as_ptr();
+            let mut i = 0_usize;
+            while i + 4 <= len {
+                let av = vabsq_f32(vld1q_f32(px.add(i)));
+                let fin = vcleq_f32(av, fmax);
+                all_fin = core::arch::aarch64::vandq_u32(all_fin, fin);
+                vmax = vmaxq_f32(vmax, av);
+                i += 4;
+            }
+            if vminvq_u32(all_fin) == 0 {
+                out_i8.fill(0);
+                return 1.0 / 127.0;
+            }
+            let mut max_abs = vmaxvq_f32(vmax);
+            while i < len {
+                let v = *px.add(i);
+                if !v.is_finite() {
+                    out_i8.fill(0);
+                    return 1.0 / 127.0;
+                }
+                let av = v.abs();
+                if av > max_abs {
+                    max_abs = av;
+                }
+                i += 1;
+            }
+            if !max_abs.is_finite() || max_abs < 1e-12 {
+                out_i8.fill(0);
+                return 1.0 / 127.0;
+            }
+            let scale = max_abs / 127.0;
+            let inv_scale = 1.0 / scale;
+            let clamp_lo = vdupq_n_f32(-128.0_f32);
+            let clamp_hi = vdupq_n_f32(127.0_f32);
+            let mut j = 0_usize;
+            while j + 4 <= len {
+                let qf = vminq_f32(
+                    vmaxq_f32(vmulq_n_f32(vld1q_f32(px.add(j)), inv_scale), clamp_lo),
+                    clamp_hi,
+                );
+                let mut qi = [0_i32; 4];
+                vst1q_s32(qi.as_mut_ptr(), vcvtaq_s32_f32(qf));
+                for k in 0..4 {
+                    #[expect(clippy::cast_possible_truncation, reason = "clamped to [-128, 127]")]
+                    {
+                        out_i8[j + k] = qi[k] as i8;
+                    }
+                }
+                j += 4;
+            }
+            while j < len {
+                let q = (*px.add(j) * inv_scale).round().clamp(-128.0, 127.0);
+                #[expect(clippy::cast_possible_truncation, reason = "clamped to [-128, 127]")]
+                {
+                    out_i8[j] = q as i8;
+                }
+                j += 1;
+            }
+            scale
+        }
+    }
+
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     fn quantize_absmax_i8_scalar(out_i8: &mut [i8], input: &[f32]) -> f32 {
         let mut max_abs = 0.0_f32;
         for &val in input {
@@ -1725,12 +1846,10 @@ impl BitNetRecipe {
         }
     }
 
-    #[cfg_attr(
-        not(feature = "with-kernels"),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "with-kernels apply_rope_inplace returns Result"
-        )
+    #[cfg(not(feature = "with-kernels"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "portable signature matches fallible with-kernels RoPE helper"
     )]
     pub(crate) fn apply_rope_heads(
         &self,
@@ -1739,30 +1858,21 @@ impl BitNetRecipe {
         position: usize,
         seq_len: usize,
     ) -> Result<(), K3Error> {
+        let _ = seq_len;
+        let half = head_d_even / 2;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "position and head indices fit comfortably in f32"
+        )]
         for head in vecs.chunks_exact_mut(head_d_even) {
-            #[cfg(feature = "with-kernels")]
-            {
-                apply_rope_inplace(head, head_d_even, position, seq_len, self.rope_theta, None)?;
-            }
-            #[cfg(not(feature = "with-kernels"))]
-            {
-                let _ = seq_len;
-                let half = head_d_even / 2;
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "position and head indices fit comfortably in f32"
-                )]
-                {
-                    let pos_f32 = position as f32;
-                    for i in 0..half {
-                        let freq = 1.0 / self.rope_theta.powf((2 * i) as f32 / head_d_even as f32);
-                        let angle = pos_f32 * freq;
-                        let (s, c) = (angle.sin(), angle.cos());
-                        let (x1, x2) = (head[i], head[i + half]);
-                        head[i] = x1 * c - x2 * s;
-                        head[i + half] = x1 * s + x2 * c;
-                    }
-                }
+            let pos_f32 = position as f32;
+            for i in 0..half {
+                let freq = 1.0 / self.rope_theta.powf((2 * i) as f32 / head_d_even as f32);
+                let angle = pos_f32 * freq;
+                let (s, c) = (angle.sin(), angle.cos());
+                let (x1, x2) = (head[i], head[i + half]);
+                head[i] = x1 * c - x2 * s;
+                head[i + half] = x1 * s + x2 * c;
             }
         }
         Ok(())
