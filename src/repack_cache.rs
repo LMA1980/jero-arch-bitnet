@@ -728,6 +728,10 @@ impl DecodeWorkerPool {
     /// # Errors
     ///
     /// Propagates the first [`K3Error`] returned by any partition or reports worker panic failure.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches row-parallel BitNet closures across M5 spin team, Rayon, and sequential fallback"
+    )]
     pub fn par_for_each_rows<F>(
         &self,
         output: &mut [f32],
@@ -759,6 +763,102 @@ impl DecodeWorkerPool {
         }
         let align = chunk_align.max(1);
         let total_chunks = output.len().div_ceil(align);
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        if output.len() >= 128 && rayon::current_thread_index().is_some() {
+            let r_threads = rayon::current_num_threads();
+            if r_threads > 1 && total_chunks > 1 {
+                use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                let target_tiles = r_threads.saturating_mul(6).min(total_chunks);
+                let tile_chunks = total_chunks.div_ceil(target_tiles).max(4);
+                let tile_rows = tile_chunks.saturating_mul(align);
+                let num_tiles = output.len().div_ceil(tile_rows);
+                if num_tiles <= 1 {
+                    return op(0, output);
+                }
+                let next_tile = AtomicUsize::new(0);
+                let has_err = AtomicBool::new(false);
+                let first_err: Mutex<Option<K3Error>> = Mutex::new(None);
+                let out_addr = output.as_mut_ptr() as usize;
+                let out_len = output.len();
+                #[cfg(feature = "with-kernels")]
+                {
+                    let dispatched = jero_kernels_rvv::try_parallel_for_m5(num_tiles, |tile| {
+                        if has_err.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let row_start = tile * tile_rows;
+                        let len = (out_len - row_start).min(tile_rows);
+                        // SAFETY: Dynamic tile indices `[row_start..row_start + len]` are strictly
+                        // disjoint within `output[..out_len]`, and `try_parallel_for_m5` joins all workers.
+                        let slice = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                len,
+                            )
+                        };
+                        if let Err(err) = op(row_start, slice) {
+                            has_err.store(true, Ordering::Release);
+                            let mut guard =
+                                first_err.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                        }
+                    });
+                    if dispatched {
+                        if has_err.load(Ordering::Acquire)
+                            && let Some(err) = first_err
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .take()
+                        {
+                            return Err(err);
+                        }
+                        return Ok(());
+                    }
+                }
+                rayon::broadcast(|_| {
+                    loop {
+                        if has_err.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let tile = next_tile.fetch_add(1, Ordering::Relaxed);
+                        if tile >= num_tiles {
+                            break;
+                        }
+                        let row_start = tile * tile_rows;
+                        let len = (out_len - row_start).min(tile_rows);
+                        // SAFETY: Dynamic tile indices `[row_start..row_start + len]` are strictly
+                        // disjoint within `output[..out_len]`, and `broadcast` joins all workers.
+                        let slice = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                len,
+                            )
+                        };
+                        if let Err(err) = op(row_start, slice) {
+                            has_err.store(true, Ordering::Release);
+                            let mut guard =
+                                first_err.lock().unwrap_or_else(PoisonError::into_inner);
+                            if guard.is_none() {
+                                *guard = Some(err);
+                            }
+                            break;
+                        }
+                    }
+                });
+                if has_err.load(Ordering::Acquire)
+                    && let Some(err) = first_err
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take()
+                {
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            return op(0, output);
+        }
         let parts = self.workers.min(total_chunks);
         let Some(shared) = &self.shared else {
             return op(0, output);
@@ -2550,7 +2650,318 @@ fn dot_i2_s_4row_rvv(
     totals
 }
 
-fn eval_tq2_0_packed_rows(
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn sdot_i8x16_bitnet(
+    mut acc: core::arch::aarch64::int32x4_t,
+    a: core::arch::aarch64::int8x16_t,
+    b: core::arch::aarch64::int8x16_t,
+) -> core::arch::aarch64::int32x4_t {
+    // SAFETY: Caller ensures `dotprod` feature is enabled.
+    unsafe {
+        core::arch::asm!(
+            "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
+            acc = inout(vreg) acc,
+            a = in(vreg) a,
+            b = in(vreg) b,
+            options(nomem, nostack, pure),
+        );
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,dotprod")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dot_tq2_0_4row_sdot(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    act_i8: &[i8],
+    blocks_per_row: usize,
+    lut: &[f32; 65_536],
+    act_scale: f32,
+) -> [f32; 4] {
+    use core::arch::aarch64::{
+        vaddvq_s32, vandq_u8, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8, vld1q_u8,
+        vreinterpretq_s8_u8, vshrq_n_u8, vsubq_s8,
+    };
+    // SAFETY: Caller ensures each row holds `blocks_per_row * 66` bytes and `act_i8` holds `blocks_per_row * 256` bytes.
+    unsafe {
+        let mask3 = vdupq_n_u8(0x03);
+        let one = vdupq_n_s8(1);
+        let mut sum0 = 0.0_f32;
+        let mut sum1 = 0.0_f32;
+        let mut sum2 = 0.0_f32;
+        let mut sum3 = 0.0_f32;
+        let pr = [r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr()];
+        for blk in 0..blocks_per_row {
+            let boff = blk * 66;
+            let px_blk = act_i8.as_ptr().add(blk * 256);
+            let mut a0 = vdupq_n_s32(0);
+            let mut a1 = vdupq_n_s32(0);
+            let mut a2 = vdupq_n_s32(0);
+            let mut a3 = vdupq_n_s32(0);
+            for half in 0..2_usize {
+                let hoff = boff + half * 32;
+                let px = px_blk.add(half * 128);
+                macro_rules! step_half_part {
+                    ($p_off:expr, $x_off:expr) => {{
+                        let x0 = vld1q_s8(px.add($x_off));
+                        let x1 = vld1q_s8(px.add($x_off + 32));
+                        let x2 = vld1q_s8(px.add($x_off + 64));
+                        let x3 = vld1q_s8(px.add($x_off + 96));
+                        macro_rules! acc_row {
+                            ($acc:expr, $ptr:expr) => {{
+                                let q = vld1q_u8($ptr.add(hoff + $p_off));
+                                let w0 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask3)), one);
+                                let w1 = vsubq_s8(
+                                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q), mask3)),
+                                    one,
+                                );
+                                let w2 = vsubq_s8(
+                                    vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q), mask3)),
+                                    one,
+                                );
+                                let w3 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q)), one);
+                                let t = sdot_i8x16_bitnet($acc, w0, x0);
+                                let t = sdot_i8x16_bitnet(t, w1, x1);
+                                let t = sdot_i8x16_bitnet(t, w2, x2);
+                                sdot_i8x16_bitnet(t, w3, x3)
+                            }};
+                        }
+                        a0 = acc_row!(a0, pr[0]);
+                        a1 = acc_row!(a1, pr[1]);
+                        a2 = acc_row!(a2, pr[2]);
+                        a3 = acc_row!(a3, pr[3]);
+                    }};
+                }
+                step_half_part!(0, 0);
+                step_half_part!(16, 16);
+            }
+            let d0 = lut[usize::from(u16::from_le_bytes([
+                *pr[0].add(boff + 64),
+                *pr[0].add(boff + 65),
+            ]))] * act_scale;
+            let d1 = lut[usize::from(u16::from_le_bytes([
+                *pr[1].add(boff + 64),
+                *pr[1].add(boff + 65),
+            ]))] * act_scale;
+            let d2 = lut[usize::from(u16::from_le_bytes([
+                *pr[2].add(boff + 64),
+                *pr[2].add(boff + 65),
+            ]))] * act_scale;
+            let d3 = lut[usize::from(u16::from_le_bytes([
+                *pr[3].add(boff + 64),
+                *pr[3].add(boff + 65),
+            ]))] * act_scale;
+            let dot0 = vaddvq_s32(a0);
+            let dot1 = vaddvq_s32(a1);
+            let dot2 = vaddvq_s32(a2);
+            let dot3 = vaddvq_s32(a3);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "256-element int32 block sum fits safely in f32 mantissa"
+            )]
+            {
+                sum0 += (dot0 as f32) * d0;
+                sum1 += (dot1 as f32) * d1;
+                sum2 += (dot2 as f32) * d2;
+                sum3 += (dot3 as f32) * d3;
+            }
+        }
+        [sum0, sum1, sum2, sum3]
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_tq2_0_1row_sdot(
+    row: &[u8],
+    act_i8: &[i8],
+    blocks_per_row: usize,
+    lut: &[f32; 65_536],
+    act_scale: f32,
+) -> f32 {
+    use core::arch::aarch64::{
+        vaddvq_s32, vandq_u8, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8, vld1q_u8,
+        vreinterpretq_s8_u8, vshrq_n_u8, vsubq_s8,
+    };
+    // SAFETY: Caller ensures `row` holds `blocks_per_row * 66` bytes and `act_i8` holds `blocks_per_row * 256` bytes.
+    unsafe {
+        let mask3 = vdupq_n_u8(0x03);
+        let one = vdupq_n_s8(1);
+        let mut sum = 0.0_f32;
+        let pr = row.as_ptr();
+        for blk in 0..blocks_per_row {
+            let boff = blk * 66;
+            let px_blk = act_i8.as_ptr().add(blk * 256);
+            let mut a = vdupq_n_s32(0);
+            for half in 0..2_usize {
+                let hoff = boff + half * 32;
+                let px = px_blk.add(half * 128);
+                for (p_off, x_off) in [(0_usize, 0_usize), (16_usize, 16_usize)] {
+                    let q = vld1q_u8(pr.add(hoff + p_off));
+                    a = sdot_i8x16_bitnet(
+                        a,
+                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask3)), one),
+                        vld1q_s8(px.add(x_off)),
+                    );
+                    a = sdot_i8x16_bitnet(
+                        a,
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q), mask3)),
+                            one,
+                        ),
+                        vld1q_s8(px.add(x_off + 32)),
+                    );
+                    a = sdot_i8x16_bitnet(
+                        a,
+                        vsubq_s8(
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q), mask3)),
+                            one,
+                        ),
+                        vld1q_s8(px.add(x_off + 64)),
+                    );
+                    a = sdot_i8x16_bitnet(
+                        a,
+                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q)), one),
+                        vld1q_s8(px.add(x_off + 96)),
+                    );
+                }
+            }
+            let d = lut[usize::from(u16::from_le_bytes([*pr.add(boff + 64), *pr.add(boff + 65)]))]
+                * act_scale;
+            let dot = vaddvq_s32(a);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "256-element int32 block sum fits safely in f32 mantissa"
+            )]
+            {
+                sum += (dot as f32) * d;
+            }
+        }
+        sum
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_i2_s_4row_sdot(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    act_i8: &[i8],
+    blocks_per_row: usize,
+) -> [i32; 4] {
+    use core::arch::aarch64::{
+        vaddvq_s32, vandq_u8, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8, vld1q_u8,
+        vreinterpretq_s8_u8, vshrq_n_u8, vsubq_s8,
+    };
+    // SAFETY: Caller ensures rows hold `blocks_per_row * 32` bytes and `act_i8` holds `blocks_per_row * 128` bytes.
+    unsafe {
+        let mask3 = vdupq_n_u8(0x03);
+        let one = vdupq_n_s8(1);
+        let mut a0 = vdupq_n_s32(0);
+        let mut a1 = vdupq_n_s32(0);
+        let mut a2 = vdupq_n_s32(0);
+        let mut a3 = vdupq_n_s32(0);
+        let pr = [r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr()];
+        for blk in 0..blocks_per_row {
+            let boff = blk * 32;
+            let px = act_i8.as_ptr().add(blk * 128);
+            for (p_off, x_off) in [(0_usize, 0_usize), (16_usize, 16_usize)] {
+                let x0 = vld1q_s8(px.add(x_off));
+                let x1 = vld1q_s8(px.add(x_off + 32));
+                let x2 = vld1q_s8(px.add(x_off + 64));
+                let x3 = vld1q_s8(px.add(x_off + 96));
+                macro_rules! acc_row {
+                    ($acc:expr, $ptr:expr) => {{
+                        let q = vld1q_u8($ptr.add(boff + p_off));
+                        let w0 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q)), one);
+                        let w1 = vsubq_s8(
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q), mask3)),
+                            one,
+                        );
+                        let w2 = vsubq_s8(
+                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q), mask3)),
+                            one,
+                        );
+                        let w3 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask3)), one);
+                        let t = sdot_i8x16_bitnet($acc, w0, x0);
+                        let t = sdot_i8x16_bitnet(t, w1, x1);
+                        let t = sdot_i8x16_bitnet(t, w2, x2);
+                        sdot_i8x16_bitnet(t, w3, x3)
+                    }};
+                }
+                a0 = acc_row!(a0, pr[0]);
+                a1 = acc_row!(a1, pr[1]);
+                a2 = acc_row!(a2, pr[2]);
+                a3 = acc_row!(a3, pr[3]);
+            }
+        }
+        [
+            vaddvq_s32(a0),
+            vaddvq_s32(a1),
+            vaddvq_s32(a2),
+            vaddvq_s32(a3),
+        ]
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_i2_s_1row_sdot(row: &[u8], act_i8: &[i8], blocks_per_row: usize) -> i32 {
+    use core::arch::aarch64::{
+        vaddvq_s32, vandq_u8, vdupq_n_s8, vdupq_n_s32, vdupq_n_u8, vld1q_s8, vld1q_u8,
+        vreinterpretq_s8_u8, vshrq_n_u8, vsubq_s8,
+    };
+    // SAFETY: Caller ensures row holds `blocks_per_row * 32` bytes and `act_i8` holds `blocks_per_row * 128` bytes.
+    unsafe {
+        let mask3 = vdupq_n_u8(0x03);
+        let one = vdupq_n_s8(1);
+        let mut a = vdupq_n_s32(0);
+        let pr = row.as_ptr();
+        for blk in 0..blocks_per_row {
+            let boff = blk * 32;
+            let px = act_i8.as_ptr().add(blk * 128);
+            for (p_off, x_off) in [(0_usize, 0_usize), (16_usize, 16_usize)] {
+                let q = vld1q_u8(pr.add(boff + p_off));
+                a = sdot_i8x16_bitnet(
+                    a,
+                    vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q)), one),
+                    vld1q_s8(px.add(x_off)),
+                );
+                a = sdot_i8x16_bitnet(
+                    a,
+                    vsubq_s8(
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q), mask3)),
+                        one,
+                    ),
+                    vld1q_s8(px.add(x_off + 32)),
+                );
+                a = sdot_i8x16_bitnet(
+                    a,
+                    vsubq_s8(
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q), mask3)),
+                        one,
+                    ),
+                    vld1q_s8(px.add(x_off + 64)),
+                );
+                a = sdot_i8x16_bitnet(
+                    a,
+                    vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask3)), one),
+                    vld1q_s8(px.add(x_off + 96)),
+                );
+            }
+        }
+        vaddvq_s32(a)
+    }
+}
+
+pub(crate) fn eval_tq2_0_packed_rows(
     out_chunk: &mut [f32],
     packed_rows: &[u8],
     row_bytes: usize,
@@ -2562,6 +2973,43 @@ fn eval_tq2_0_packed_rows(
     let lut = f16_lm_head_lut();
     let count = out_chunk.len();
     let mut r_local = 0_usize;
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        while r_local + 4 <= count {
+            let base = (row_offset + r_local) * row_bytes;
+            // SAFETY: `dotprod` detected above; row offsets validated by caller.
+            let sums = unsafe {
+                dot_tq2_0_4row_sdot(
+                    &packed_rows[base..base + row_bytes],
+                    &packed_rows[base + row_bytes..base + 2 * row_bytes],
+                    &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes],
+                    &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes],
+                    act_i8,
+                    blocks_per_row,
+                    lut,
+                    act_scale,
+                )
+            };
+            out_chunk[r_local..r_local + 4].copy_from_slice(&sums);
+            r_local += 4;
+        }
+        while r_local < count {
+            let base = (row_offset + r_local) * row_bytes;
+            // SAFETY: `dotprod` detected above; row offset validated by caller.
+            out_chunk[r_local] = unsafe {
+                dot_tq2_0_1row_sdot(
+                    &packed_rows[base..base + row_bytes],
+                    act_i8,
+                    blocks_per_row,
+                    lut,
+                    act_scale,
+                )
+            };
+            r_local += 1;
+        }
+        return;
+    }
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     if has_vlen_at_least_256() {
@@ -2604,7 +3052,7 @@ fn eval_tq2_0_packed_rows(
     }
 }
 
-fn eval_i2_s_packed_rows(
+pub(crate) fn eval_i2_s_packed_rows(
     out_chunk: &mut [f32],
     packed_rows: &[u8],
     row_bytes: usize,
@@ -2615,6 +3063,50 @@ fn eval_i2_s_packed_rows(
 ) {
     let count = out_chunk.len();
     let mut r_local = 0_usize;
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if std::arch::is_aarch64_feature_detected!("dotprod") {
+        while r_local + 4 <= count {
+            let base = (row_offset + r_local) * row_bytes;
+            // SAFETY: `dotprod` detected above; row offsets validated by caller.
+            let dots = unsafe {
+                dot_i2_s_4row_sdot(
+                    &packed_rows[base..base + row_bytes],
+                    &packed_rows[base + row_bytes..base + 2 * row_bytes],
+                    &packed_rows[base + 2 * row_bytes..base + 3 * row_bytes],
+                    &packed_rows[base + 3 * row_bytes..base + 4 * row_bytes],
+                    act_i8,
+                    blocks_per_row,
+                )
+            };
+            for j in 0..4 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "row int32 ternary dot product scales accurately in f32"
+                )]
+                {
+                    out_chunk[r_local + j] = (dots[j] as f32) * combined_scale;
+                }
+            }
+            r_local += 4;
+        }
+        while r_local < count {
+            let base = (row_offset + r_local) * row_bytes;
+            // SAFETY: `dotprod` detected above; row offset validated by caller.
+            let dot = unsafe {
+                dot_i2_s_1row_sdot(&packed_rows[base..base + row_bytes], act_i8, blocks_per_row)
+            };
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "row int32 ternary dot product scales accurately in f32"
+            )]
+            {
+                out_chunk[r_local] = (dot as f32) * combined_scale;
+            }
+            r_local += 1;
+        }
+        return;
+    }
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     if has_vlen_at_least_256() {
@@ -3442,9 +3934,276 @@ fn dot_4row_bf16_rvv(w0: &[u16], w1: &[u16], w2: &[u16], w3: &[u16], x: &[f32]) 
     [d0, d1, d2, d3]
 }
 
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,fp16")]
+#[inline]
+unsafe fn f16_to_f32_bitnet_neon(
+    bits: core::arch::aarch64::uint16x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{
+        vabsq_f32, vandq_u32, vbslq_f32, vceqq_u32, vcleq_f32, vdupq_n_f32, vdupq_n_u32, vorrq_u32,
+        vreinterpretq_f32_u32, vshll_n_u16, vshrq_n_u32,
+    };
+    let val: core::arch::aarch64::float32x4_t;
+    // SAFETY: Caller verified `fp16` support; `fcvtl` widens 4x IEEE `f16` lanes to `f32`.
+    unsafe {
+        core::arch::asm!(
+            "fcvtl {out:v}.4s, {inp:v}.4h",
+            out = out(vreg) val,
+            inp = in(vreg) bits,
+            options(nomem, nostack, pure),
+        );
+    }
+    let finite = vcleq_f32(vabsq_f32(val), vdupq_n_f32(f32::MAX));
+    #[cfg(feature = "with-kernels")]
+    {
+        let _ = (
+            vshll_n_u16::<1>,
+            vshrq_n_u32::<1>,
+            vandq_u32,
+            vceqq_u32,
+            vorrq_u32,
+            vreinterpretq_f32_u32,
+            vdupq_n_u32,
+        );
+        vbslq_f32(finite, val, vdupq_n_f32(0.0_f32))
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        // Match `BitNetRecipe::convert_f16` (`+-0.0625` on `exp == 31` inf/NaN).
+        let raw_u32 = vshll_n_u16::<16>(bits);
+        let sign_bit = vandq_u32(raw_u32, vdupq_n_u32(0x8000_0000));
+        let mag_bits = vdupq_n_u32(0.0625_f32.to_bits());
+        let clamped = vreinterpretq_f32_u32(vorrq_u32(sign_bit, mag_bits));
+        let _ = (vshrq_n_u32::<1>, vceqq_u32);
+        vbslq_f32(finite, val, clamped)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon,fp16")]
+#[allow(clippy::too_many_lines)]
+unsafe fn dot_4row_f16_neon(w0: &[u16], w1: &[u16], w2: &[u16], w3: &[u16], x: &[f32]) -> [f32; 4] {
+    use core::arch::aarch64::{vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1_u16, vld1q_f32, vld1q_u16};
+    #[cfg(not(feature = "with-kernels"))]
+    use core::arch::aarch64::{vget_high_u16, vget_low_u16};
+    let cols = x.len();
+    // SAFETY: Caller guarantees all 4 weight slices and `x` hold at least `cols` elements.
+    unsafe {
+        #[cfg(feature = "with-kernels")]
+        let (mut a0, mut a1, mut a2, mut a3, mut i) = {
+            use core::arch::aarch64::{vaddq_f32, vandq_u16, vbicq_u16, vceqq_u16, vdupq_n_u16};
+            let v_7c00 = vdupq_n_u16(0x7C00);
+            let mut a0_lo = vdupq_n_f32(0.0);
+            let mut a0_hi = vdupq_n_f32(0.0);
+            let mut a1_lo = vdupq_n_f32(0.0);
+            let mut a1_hi = vdupq_n_f32(0.0);
+            let mut a2_lo = vdupq_n_f32(0.0);
+            let mut a2_hi = vdupq_n_f32(0.0);
+            let mut a3_lo = vdupq_n_f32(0.0);
+            let mut a3_hi = vdupq_n_f32(0.0);
+            let p0 = w0.as_ptr();
+            let p1 = w1.as_ptr();
+            let p2 = w2.as_ptr();
+            let p3 = w3.as_ptr();
+            let px = x.as_ptr();
+            let mut i = 0_usize;
+            while i + 8 <= cols {
+                let xlo = vld1q_f32(px.add(i));
+                let xhi = vld1q_f32(px.add(i + 4));
+                macro_rules! f16_acc8 {
+                    ($p:expr, $alo:expr, $ahi:expr) => {{
+                        let h = vld1q_u16($p.add(i));
+                        let hc = vbicq_u16(h, vceqq_u16(vandq_u16(h, v_7c00), v_7c00));
+                        let flo: core::arch::aarch64::float32x4_t;
+                        let fhi: core::arch::aarch64::float32x4_t;
+                        core::arch::asm!(
+                            "fcvtl {flo:v}.4s, {hc:v}.4h",
+                            "fcvtl2 {fhi:v}.4s, {hc:v}.8h",
+                            hc = in(vreg) hc,
+                            flo = out(vreg) flo,
+                            fhi = out(vreg) fhi,
+                            options(nomem, nostack, pure),
+                        );
+                        $alo = vfmaq_f32($alo, flo, xlo);
+                        $ahi = vfmaq_f32($ahi, fhi, xhi);
+                    }};
+                }
+                f16_acc8!(p0, a0_lo, a0_hi);
+                f16_acc8!(p1, a1_lo, a1_hi);
+                f16_acc8!(p2, a2_lo, a2_hi);
+                f16_acc8!(p3, a3_lo, a3_hi);
+                i += 8;
+            }
+            (
+                vaddq_f32(a0_lo, a0_hi),
+                vaddq_f32(a1_lo, a1_hi),
+                vaddq_f32(a2_lo, a2_hi),
+                vaddq_f32(a3_lo, a3_hi),
+                i,
+            )
+        };
+        #[cfg(not(feature = "with-kernels"))]
+        let (mut a0, mut a1, mut a2, mut a3, mut i) = {
+            let mut a0 = vdupq_n_f32(0.0);
+            let mut a1 = vdupq_n_f32(0.0);
+            let mut a2 = vdupq_n_f32(0.0);
+            let mut a3 = vdupq_n_f32(0.0);
+            let p0 = w0.as_ptr();
+            let p1 = w1.as_ptr();
+            let p2 = w2.as_ptr();
+            let p3 = w3.as_ptr();
+            let px = x.as_ptr();
+            let mut i = 0_usize;
+            while i + 8 <= cols {
+                let xlo = vld1q_f32(px.add(i));
+                let xhi = vld1q_f32(px.add(i + 4));
+                let h0 = vld1q_u16(p0.add(i));
+                a0 = vfmaq_f32(a0, f16_to_f32_bitnet_neon(vget_low_u16(h0)), xlo);
+                a0 = vfmaq_f32(a0, f16_to_f32_bitnet_neon(vget_high_u16(h0)), xhi);
+                let h1 = vld1q_u16(p1.add(i));
+                a1 = vfmaq_f32(a1, f16_to_f32_bitnet_neon(vget_low_u16(h1)), xlo);
+                a1 = vfmaq_f32(a1, f16_to_f32_bitnet_neon(vget_high_u16(h1)), xhi);
+                let h2 = vld1q_u16(p2.add(i));
+                a2 = vfmaq_f32(a2, f16_to_f32_bitnet_neon(vget_low_u16(h2)), xlo);
+                a2 = vfmaq_f32(a2, f16_to_f32_bitnet_neon(vget_high_u16(h2)), xhi);
+                let h3 = vld1q_u16(p3.add(i));
+                a3 = vfmaq_f32(a3, f16_to_f32_bitnet_neon(vget_low_u16(h3)), xlo);
+                a3 = vfmaq_f32(a3, f16_to_f32_bitnet_neon(vget_high_u16(h3)), xhi);
+                i += 8;
+            }
+            (a0, a1, a2, a3, i)
+        };
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let px = x.as_ptr();
+        while i + 4 <= cols {
+            let xv = vld1q_f32(px.add(i));
+            a0 = vfmaq_f32(a0, f16_to_f32_bitnet_neon(vld1_u16(p0.add(i))), xv);
+            a1 = vfmaq_f32(a1, f16_to_f32_bitnet_neon(vld1_u16(p1.add(i))), xv);
+            a2 = vfmaq_f32(a2, f16_to_f32_bitnet_neon(vld1_u16(p2.add(i))), xv);
+            a3 = vfmaq_f32(a3, f16_to_f32_bitnet_neon(vld1_u16(p3.add(i))), xv);
+            i += 4;
+        }
+        let mut out = [
+            vaddvq_f32(a0),
+            vaddvq_f32(a1),
+            vaddvq_f32(a2),
+            vaddvq_f32(a3),
+        ];
+        while i < cols {
+            let xv = *px.add(i);
+            out[0] += BitNetRecipe::convert_f16(*p0.add(i)) * xv;
+            out[1] += BitNetRecipe::convert_f16(*p1.add(i)) * xv;
+            out[2] += BitNetRecipe::convert_f16(*p2.add(i)) * xv;
+            out[3] += BitNetRecipe::convert_f16(*p3.add(i)) * xv;
+            i += 1;
+        }
+        out
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn bf16_to_f32_bitnet_neon(
+    bits: core::arch::aarch64::uint16x4_t,
+) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{
+        vandq_u32, vbslq_f32, vceqq_u32, vdupq_n_u32, vorrq_u32, vreinterpretq_f32_u32,
+        vshll_n_u16, vshrq_n_u32,
+    };
+    let raw_u32 = vshll_n_u16::<16>(bits);
+    let is_non_finite = vceqq_u32(
+        vandq_u32(vshrq_n_u32::<23>(raw_u32), vdupq_n_u32(0xFF)),
+        vdupq_n_u32(0xFF),
+    );
+    #[cfg(feature = "with-kernels")]
+    let clamped = vreinterpretq_f32_u32(vdupq_n_u32(0));
+    #[cfg(not(feature = "with-kernels"))]
+    let clamped = vreinterpretq_f32_u32(vorrq_u32(
+        vandq_u32(raw_u32, vdupq_n_u32(0x8000_0000)),
+        vdupq_n_u32(0.0625_f32.to_bits()),
+    ));
+    #[cfg(feature = "with-kernels")]
+    let _ = vorrq_u32;
+    vbslq_f32(is_non_finite, clamped, vreinterpretq_f32_u32(raw_u32))
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[target_feature(enable = "neon")]
+unsafe fn dot_4row_bf16_neon(
+    w0: &[u16],
+    w1: &[u16],
+    w2: &[u16],
+    w3: &[u16],
+    x: &[f32],
+) -> [f32; 4] {
+    use core::arch::aarch64::{
+        vaddvq_f32, vdupq_n_f32, vfmaq_f32, vget_high_u16, vget_low_u16, vld1_u16, vld1q_f32,
+        vld1q_u16,
+    };
+    let cols = x.len();
+    // SAFETY: Caller guarantees all 4 weight slices and `x` hold at least `cols` elements.
+    unsafe {
+        let mut a0 = vdupq_n_f32(0.0);
+        let mut a1 = vdupq_n_f32(0.0);
+        let mut a2 = vdupq_n_f32(0.0);
+        let mut a3 = vdupq_n_f32(0.0);
+        let p0 = w0.as_ptr();
+        let p1 = w1.as_ptr();
+        let p2 = w2.as_ptr();
+        let p3 = w3.as_ptr();
+        let px = x.as_ptr();
+        let mut i = 0_usize;
+        while i + 8 <= cols {
+            let xlo = vld1q_f32(px.add(i));
+            let xhi = vld1q_f32(px.add(i + 4));
+            let h0 = vld1q_u16(p0.add(i));
+            a0 = vfmaq_f32(a0, bf16_to_f32_bitnet_neon(vget_low_u16(h0)), xlo);
+            a0 = vfmaq_f32(a0, bf16_to_f32_bitnet_neon(vget_high_u16(h0)), xhi);
+            let h1 = vld1q_u16(p1.add(i));
+            a1 = vfmaq_f32(a1, bf16_to_f32_bitnet_neon(vget_low_u16(h1)), xlo);
+            a1 = vfmaq_f32(a1, bf16_to_f32_bitnet_neon(vget_high_u16(h1)), xhi);
+            let h2 = vld1q_u16(p2.add(i));
+            a2 = vfmaq_f32(a2, bf16_to_f32_bitnet_neon(vget_low_u16(h2)), xlo);
+            a2 = vfmaq_f32(a2, bf16_to_f32_bitnet_neon(vget_high_u16(h2)), xhi);
+            let h3 = vld1q_u16(p3.add(i));
+            a3 = vfmaq_f32(a3, bf16_to_f32_bitnet_neon(vget_low_u16(h3)), xlo);
+            a3 = vfmaq_f32(a3, bf16_to_f32_bitnet_neon(vget_high_u16(h3)), xhi);
+            i += 8;
+        }
+        while i + 4 <= cols {
+            let xv = vld1q_f32(px.add(i));
+            a0 = vfmaq_f32(a0, bf16_to_f32_bitnet_neon(vld1_u16(p0.add(i))), xv);
+            a1 = vfmaq_f32(a1, bf16_to_f32_bitnet_neon(vld1_u16(p1.add(i))), xv);
+            a2 = vfmaq_f32(a2, bf16_to_f32_bitnet_neon(vld1_u16(p2.add(i))), xv);
+            a3 = vfmaq_f32(a3, bf16_to_f32_bitnet_neon(vld1_u16(p3.add(i))), xv);
+            i += 4;
+        }
+        let mut out = [
+            vaddvq_f32(a0),
+            vaddvq_f32(a1),
+            vaddvq_f32(a2),
+            vaddvq_f32(a3),
+        ];
+        while i < cols {
+            let xv = *px.add(i);
+            out[0] += BitNetRecipe::convert_bf16(*p0.add(i)) * xv;
+            out[1] += BitNetRecipe::convert_bf16(*p1.add(i)) * xv;
+            out[2] += BitNetRecipe::convert_bf16(*p2.add(i)) * xv;
+            out[3] += BitNetRecipe::convert_bf16(*p3.add(i)) * xv;
+            i += 1;
+        }
+        out
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal compact F16/BF16 LUT + 4-row RVV FMA LM-head slice evaluator"
+    reason = "internal compact F16/BF16 LUT + 4-row SIMD FMA LM-head slice evaluator"
 )]
 #[inline]
 fn eval_dense_half_chunk(
@@ -3460,6 +4219,36 @@ fn eval_dense_half_chunk(
     let lut = f16_lut.unwrap_or_else(|| f16_lm_head_lut());
     let mut r_local = 0_usize;
     let n_rows = chunk.len();
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if is_bf16 || std::arch::is_aarch64_feature_detected!("fp16") {
+        let rows4 = (n_rows / 4) * 4;
+        while r_local < rows4 {
+            let r0 = row_off + r_local;
+            let row0 =
+                &Aligned128::slice_as_u16(&data[r0 * blocks_per_row..(r0 + 1) * blocks_per_row])
+                    [..cols];
+            let row1 = &Aligned128::slice_as_u16(
+                &data[(r0 + 1) * blocks_per_row..(r0 + 2) * blocks_per_row],
+            )[..cols];
+            let row2 = &Aligned128::slice_as_u16(
+                &data[(r0 + 2) * blocks_per_row..(r0 + 3) * blocks_per_row],
+            )[..cols];
+            let row3 = &Aligned128::slice_as_u16(
+                &data[(r0 + 3) * blocks_per_row..(r0 + 4) * blocks_per_row],
+            )[..cols];
+            // SAFETY: `fp16` verified above when `!is_bf16`; rows hold at least `cols` `u16`s.
+            let acc = unsafe {
+                if is_bf16 {
+                    dot_4row_bf16_neon(row0, row1, row2, row3, hidden)
+                } else {
+                    dot_4row_f16_neon(row0, row1, row2, row3, hidden)
+                }
+            };
+            chunk[r_local..r_local + 4].copy_from_slice(&acc);
+            r_local += 4;
+        }
+    }
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
@@ -3920,6 +4709,10 @@ impl CompactLmHeadMatrix {
     /// # Errors
     ///
     /// Returns [`K3Error::TensorBoundsError`] if dimensions mismatch or scratch capacity is too small.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "row-parallel LM-head projection across repacked and half-precision weights"
+    )]
     pub fn project_logits_with_pool_and_scope(
         &self,
         logits: &mut [f32],
@@ -3965,6 +4758,41 @@ impl CompactLmHeadMatrix {
                 } else {
                     Some(f16_lm_head_lut())
                 };
+                #[cfg(all(
+                    feature = "with-kernels",
+                    target_os = "macos",
+                    target_arch = "aarch64",
+                    not(miri)
+                ))]
+                if logits.len() >= 128 {
+                    const TILE_ROWS: usize = 32;
+                    let num_tiles = logits.len().div_ceil(TILE_ROWS);
+                    let out_addr = logits.as_mut_ptr() as usize;
+                    let total_rows = logits.len();
+                    if jero_kernels_rvv::try_parallel_for_m5(num_tiles, |tile| {
+                        let row_off = tile * TILE_ROWS;
+                        let chunk_len = (total_rows - row_off).min(TILE_ROWS);
+                        // SAFETY: Disjoint `[row_off..row_off + chunk_len]` per tile.
+                        let chunk = unsafe {
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_off),
+                                chunk_len,
+                            )
+                        };
+                        eval_dense_half_chunk(
+                            chunk,
+                            row_off,
+                            *is_bf16,
+                            *cols,
+                            *blocks_per_row,
+                            data,
+                            hidden,
+                            lut,
+                        );
+                    }) {
+                        return Ok(());
+                    }
+                }
                 pool.par_for_each_rows(logits, 64, |row_off, chunk| {
                     eval_dense_half_chunk(
                         chunk,
